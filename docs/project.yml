@@ -1,0 +1,5 @@
+name: Sixfold
+description: Open-source macOS menu bar app that upmixes stereo to 5.1 in real time
+status: active
+roadmap: docs/ROADMAP.md
+docs: docs
