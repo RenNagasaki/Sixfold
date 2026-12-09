@@ -10,23 +10,25 @@ portal derives progress and status from the checkboxes.
 
 ## M1: Core engine and first route end to end
 
-- [ ] Build structure: SwiftPM package, standalone CMake build of the C++ core, verify.js
-- [ ] C++ core: lock-free SPSC ring buffer and adaptive drift resampler
-- [ ] C++ core: time-domain upmix (stereo to 5.1) with intensity and LR4 bass management
-- [ ] HAL device layer: device list, per-device IOProcs, one route from input to output device
-- [ ] Per-channel test tones, level meters, underrun/drift/resampler-ratio counters, soak log
-- [ ] Minimal menu bar UI: pick route devices, start/stop, test tones, meters, counters
+- [x] Build structure: SwiftPM package, standalone CMake build of the C++ core, verify.js
+- [x] C++ core: lock-free SPSC ring buffer and adaptive drift resampler
+- [x] C++ core: time-domain upmix (stereo to 5.1) with intensity and LR4 bass management
+- [x] HAL device layer: device list, per-device IOProcs, one route from input to output device
+- [x] Per-channel test tones, level meters, underrun/drift/resampler-ratio counters, soak log
+- [x] Minimal menu bar UI: pick route devices, start/stop, test tones, meters, counters
 
 ## M2: Multichannel passthrough and click-free transitions
 
 - [ ] Detect real multichannel input (signal on C/LFE/rears) and pass it through bit-exact
 - [ ] Manual override per route (auto / upmix / passthrough)
 - [ ] Keep devices running continuously, fade on every transition
+- [ ] Crossfade over device sample-time discontinuities (counted since M1)
 
 ## M3: Multiple routes
 
 - [ ] Several routes at once, summing into one output device
 - [ ] Device hot-plug and sample-rate changes without restarting the app
+- [ ] Same device as input and output
 
 ## M4: Calibration, profiles and app life cycle
 
@@ -42,7 +44,9 @@ portal derives progress and status from the checkboxes.
 ## M6: Distribution
 
 - [ ] Signed and notarized app bundle, release process
+- [ ] Universal binary (Intel)
 
 ## Backlog
 
 - Own virtual audio driver (replaces Loopback as input)
+- Loudness-compensated centre extraction with a true-peak limiter (centre currently peak-safe, about 3-6 dB quieter)
