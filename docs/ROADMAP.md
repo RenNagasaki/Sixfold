@@ -21,6 +21,7 @@ portal derives progress and status from the checkboxes.
 
 - [ ] Detect real multichannel input (signal on C/LFE/rears) and pass it through bit-exact
 - [ ] Manual override per route (auto / upmix / passthrough)
+- [ ] Menu shows the detected input format at all times (stereo, 5.1, 7.1, ...) and the active mode
 - [ ] Keep devices running continuously, fade on every transition
 - [ ] Crossfade over device sample-time discontinuities (counted since M1)
 
