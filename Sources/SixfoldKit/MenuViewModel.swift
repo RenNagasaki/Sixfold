@@ -8,6 +8,7 @@ public enum StatusMessage: Equatable, Sendable {
     case engine(EngineError)
     case soakLogFailed
     case outputMap(OutputMapProblem)
+    case inputMap(InputMapProblem)
 }
 
 public struct DeviceOption: Identifiable, Equatable, Sendable {
@@ -30,6 +31,7 @@ public struct CounterRow: Identifiable, Equatable, Sendable {
 
 public struct MeterRow: Identifiable, Equatable, Sendable {
     public let id: String
+    public let isInput: Bool
     public let shortLabel: String
     public let accessibilityLabel: String
     public let reading: MeterReading
@@ -53,9 +55,10 @@ public final class MenuViewModel {
     public private(set) var outputOptions: [DeviceOption] = []
     public private(set) var selectedInputUID: String?
     public private(set) var selectedOutputUID: String?
-    public private(set) var channelPairOptions: [ChannelPair] = []
-    public private(set) var selectedPair: ChannelPair
+    public private(set) var inputMap: InputChannelMap
     public private(set) var outputMap: OutputChannelMap
+    public private(set) var mode: RouteMode
+    public private(set) var detectHold: Float
     public private(set) var routeState: RouteState = .idle
     public private(set) var intensity: Float
     public private(set) var smallSpeakers: SpeakerMask
@@ -64,7 +67,7 @@ public final class MenuViewModel {
     public private(set) var stats = RouteStats()
     public private(set) var message: StatusMessage?
     public private(set) var soakLogURL: URL?
-    public private(set) var inputMeters: [MeterReading] = Array(repeating: .silent, count: 2)
+    public private(set) var inputMeters: [MeterReading] = Array(repeating: .silent, count: InputRole.allCases.count)
     public private(set) var outputMeters: [MeterReading] = Array(repeating: .silent, count: OutputChannel.allCases.count)
 
     public let l10n: L10n
@@ -72,7 +75,10 @@ public final class MenuViewModel {
     @ObservationIgnored private var devices: [AudioDevice] = []
     @ObservationIgnored private var lfeGainDb: Float
     @ObservationIgnored private var outputMaps: [String: OutputChannelMap]
-    @ObservationIgnored private var inputHolds = Array(repeating: PeakHold(), count: 2)
+    @ObservationIgnored private var inputMaps: [String: InputChannelMap]
+    @ObservationIgnored private var modes: [String: RouteMode]
+    @ObservationIgnored private var detectHolds: [String: Float]
+    @ObservationIgnored private var inputHolds = Array(repeating: PeakHold(), count: InputRole.allCases.count)
     @ObservationIgnored private var outputHolds = Array(repeating: PeakHold(), count: OutputChannel.allCases.count)
     @ObservationIgnored private let catalog: AudioDeviceCatalog
     @ObservationIgnored private let engine: RouteEngine
@@ -109,13 +115,18 @@ public final class MenuViewModel {
         let stored = settings.load()
         selectedInputUID = stored.inputDeviceUID
         selectedOutputUID = stored.outputDeviceUID
-        selectedPair = stored.inputPair
         intensity = stored.intensity
         smallSpeakers = stored.smallSpeakers
         crossoverHz = stored.crossoverHz
         lfeGainDb = stored.lfeGainDb
         outputMaps = stored.outputMaps
         outputMap = stored.outputMap(for: stored.outputDeviceUID)
+        inputMaps = stored.inputMaps
+        modes = stored.modes
+        detectHolds = stored.detectHolds
+        inputMap = stored.inputMap(for: stored.inputDeviceUID, inputChannels: nil)
+        mode = stored.mode(for: stored.inputDeviceUID)
+        detectHold = stored.detectHold(for: stored.inputDeviceUID)
         apply(devices: catalog.devices)
     }
 
@@ -123,7 +134,78 @@ public final class MenuViewModel {
 
     public var canStart: Bool {
         !isRouteActive && selectedInputDevice != nil && selectedOutputDevice != nil
-            && channelPairOptions.contains(selectedPair) && outputMapProblem == nil
+            && inputMapProblem == nil && outputMapProblem == nil
+    }
+
+    public var canEditInputMap: Bool {
+        !isRouteActive && selectedInputDevice != nil
+    }
+
+    /// Nil while no input device is available; that case has its own hint.
+    public var inputMapProblem: InputMapProblem? {
+        selectedInputDevice.flatMap { inputMap.problem(inputChannels: $0.inputChannels) }
+    }
+
+    public var inputMapHint: String? {
+        inputMapProblem.map { text(for: .inputMap($0)) }
+    }
+
+    public var inputFirstChannelOptions: [UInt32] {
+        InputChannelMap.firstChannelOptions(inputChannels: selectedInputDevice?.inputChannels ?? 0)
+    }
+
+    /// The shortcut shows a start only when the map equals the contiguous wiring for this device.
+    public var inputContiguousStart: UInt32? {
+        guard let device = selectedInputDevice,
+              let start = inputMap.contiguousStart(inputChannels: device.inputChannels),
+              inputFirstChannelOptions.contains(start)
+        else { return nil }
+        return start
+    }
+
+    /// Device channels plus any mapped channel beyond the device, so every picker can show its value.
+    public var inputChannelOptions: [UInt32] {
+        let available = (0..<UInt32(selectedInputDevice?.inputChannels ?? 0)).map { $0 }
+        return Array(Set(available).union(inputMap.channels.compactMap { $0 })).sorted()
+    }
+
+    public func inputChannelLabel(_ role: InputRole) -> String {
+        l10n(.inputChannelFor, l10n(Self.longKey(role)))
+    }
+
+    public func shortName(_ role: InputRole) -> String {
+        l10n(Self.shortKey(role))
+    }
+
+    public func modeLabel(_ mode: RouteMode) -> String {
+        switch mode {
+        case .auto: l10n(.modeAuto)
+        case .upmix: l10n(.modeUpmix)
+        case .passthrough: l10n(.modePassthrough)
+        }
+    }
+
+    public var detectHoldText: String {
+        l10n(.formatSeconds, l10n.number(Double(detectHold), fractionDigits: 0))
+    }
+
+    /// While the route runs: what arrives and what the route does with it; otherwise "Not running".
+    public var statusLine: String {
+        guard isRouteActive else { return l10n(.statusNotRunning) }
+        let format: L10nKey = switch stats.inputFormat {
+        case .none: .inputFormatNone
+        case .stereo: .inputFormatStereo
+        case .surround51: .inputFormat51
+        case .surround71: .inputFormat71
+        }
+        let active: L10nKey = stats.activeMode == .passthrough ? .modePassthrough : .modeUpmix
+        let setting: L10nKey = mode == .auto ? .statusSettingAuto : .statusSettingManual
+        return l10n(.statusRunning, l10n(format), l10n(active), l10n(setting))
+    }
+
+    /// Bass management only acts on the upmix branch.
+    public var bassManagementNote: String? {
+        isRouteActive && stats.activeMode == .passthrough ? l10n(.bassUpmixOnly) : nil
     }
 
     public var canEditOutputMap: Bool {
@@ -189,18 +271,21 @@ public final class MenuViewModel {
         l10n(.testToneChannel, l10n(Self.longKey(channel)))
     }
 
+    /// Input rows only for wired roles, then one row per output channel.
     public var meterRows: [MeterRow] {
-        let inputs = [OutputChannel.left, .right].enumerated().map { index, channel in
+        let inputs = inputMap.wiredRoles.map { role in
             meterRow(
-                id: "in.\(index)",
-                shortLabel: l10n(Self.shortKey(channel)),
-                accessibilityLabel: l10n(.meterInput, l10n(Self.longKey(channel))),
-                reading: inputMeters[index]
+                id: "in.\(role.rawValue)",
+                isInput: true,
+                shortLabel: l10n(Self.shortKey(role)),
+                accessibilityLabel: l10n(.meterInput, l10n(Self.longKey(role))),
+                reading: inputMeters[role.rawValue]
             )
         }
         let outputs = OutputChannel.allCases.map { channel in
             meterRow(
                 id: "out.\(channel.rawValue)",
+                isInput: false,
                 shortLabel: l10n(Self.shortKey(channel)),
                 accessibilityLabel: l10n(.meterOutput, l10n(Self.longKey(channel))),
                 reading: outputMeters[channel.rawValue]
@@ -246,6 +331,10 @@ public final class MenuViewModel {
                 label: l10n(.counterOutputGaps),
                 value: gaps(s.outputDiscontinuities, frames: s.lastOutputGapFrames, at: s.lastOutputGapSec)
             ),
+            CounterRow(id: .counterModeSwitches, label: l10n(.counterModeSwitches), value: l10n.integer(s.modeSwitches)),
+            CounterRow(id: .counterSeamFades, label: l10n(.counterSeamFades), value: l10n.integer(s.inputSeamFades)),
+            CounterRow(id: .counterSeamsSkipped, label: l10n(.counterSeamsSkipped), value: l10n.integer(s.inputSeamsSkipped)),
+            CounterRow(id: .counterGapFades, label: l10n(.counterGapFades), value: l10n.integer(s.outputGapFades)),
         ]
     }
 
@@ -271,10 +360,12 @@ public final class MenuViewModel {
             selectedOutputUID = nil
             outputMap = .identity
         }
-        rebuildOptions()
-        if let first = channelPairOptions.first, !channelPairOptions.contains(selectedPair) {
-            selectedPair = first
+        mode = uid.flatMap { modes[$0] } ?? RouteSettings.defaultMode
+        detectHold = uid.flatMap { detectHolds[$0] } ?? RouteSettings.defaultDetectHold
+        if case .inputMap = message {
+            message = nil
         }
+        rebuildOptions()
         persist()
     }
 
@@ -295,9 +386,35 @@ public final class MenuViewModel {
         updateOutputMap(map)
     }
 
-    public func selectPair(_ pair: ChannelPair) {
-        selectedPair = pair
+    public func setFirstInputChannel(_ first: UInt32) {
+        guard let device = selectedInputDevice else { return }
+        updateInputMap(.contiguous(from: first, channelCount: device.inputChannels))
+    }
+
+    /// nil = not used; L and R cannot be unwired, so nil for them is ignored.
+    public func setInputChannel(_ role: InputRole, to channel: UInt32?) {
+        guard channel != nil || !role.isRequired else { return }
+        var map = inputMap
+        map[role] = channel
+        updateInputMap(map)
+    }
+
+    public func setMode(_ value: RouteMode) {
+        mode = value
+        if let uid = selectedInputUID {
+            modes[uid] = value
+        }
         persist()
+        perform { () throws(EngineError) in try engine.setMode(value) }
+    }
+
+    public func setDetectHold(_ seconds: Float) {
+        detectHold = RouteSettings.clampedHold(seconds)
+        if let uid = selectedInputUID {
+            detectHolds[uid] = detectHold
+        }
+        persist()
+        perform { () throws(EngineError) in try engine.setDetectHold(detectHold) }
     }
 
     public func setRouteActive(_ active: Bool) async {
@@ -328,6 +445,10 @@ public final class MenuViewModel {
             message = .deviceUnavailable
             return
         }
+        if let problem = inputMap.problem(inputChannels: input.inputChannels) {
+            message = .inputMap(problem)
+            return
+        }
         if let problem = outputMap.problem(outputChannels: output.outputChannels) {
             message = .outputMap(problem)
             return
@@ -335,12 +456,14 @@ public final class MenuViewModel {
         var config = RouteConfig.defaults
         config.inputDevice = input.id
         config.outputDevice = output.id
-        config.inputPair = selectedPair
+        config.inputMap = inputMap
         config.outputMap = outputMap.channels
         config.intensity = intensity
         config.smallSpeakers = smallSpeakers
         config.crossoverHz = crossoverHz
         config.lfeGainDb = lfeGainDb
+        config.mode = mode
+        config.detectHoldSec = detectHold
         do {
             try engine.start(config)
         } catch {
@@ -348,6 +471,7 @@ public final class MenuViewModel {
             return
         }
         routeState = .priming
+        stats = RouteStats()
         testTone = nil
         activity.begin()
         statsScheduler.start(every: Self.statsInterval) { [weak self] in
@@ -486,11 +610,8 @@ public final class MenuViewModel {
         let outputs = devices.filter { $0.outputChannels >= OutputChannel.allCases.count && $0.uid != selectedInputUID }
         inputOptions = options(inputs, selected: selectedInputUID)
         outputOptions = options(outputs, selected: selectedOutputUID)
-        if let input = selectedInputDevice {
-            channelPairOptions = ChannelPair.options(channelCount: input.inputChannels)
-        } else {
-            channelPairOptions = selectedInputUID == nil ? [] : [selectedPair]
-        }
+        inputMap = selectedInputUID.flatMap { inputMaps[$0] }
+            ?? .defaultMap(inputChannels: selectedInputDevice?.inputChannels)
     }
 
     private func options(_ list: [AudioDevice], selected: String?) -> [DeviceOption] {
@@ -506,6 +627,16 @@ public final class MenuViewModel {
         outputMap = map
         outputMaps[uid] = map
         if case .outputMap = message {
+            message = nil
+        }
+        persist()
+    }
+
+    private func updateInputMap(_ map: InputChannelMap) {
+        guard canEditInputMap, let uid = selectedInputUID else { return }
+        inputMap = map
+        inputMaps[uid] = map
+        if case .inputMap = message {
             message = nil
         }
         persist()
@@ -540,12 +671,14 @@ public final class MenuViewModel {
             RouteSettings(
                 inputDeviceUID: selectedInputUID,
                 outputDeviceUID: selectedOutputUID,
-                inputPair: selectedPair,
                 intensity: intensity,
                 smallSpeakers: smallSpeakers,
                 crossoverHz: crossoverHz,
                 lfeGainDb: lfeGainDb,
-                outputMaps: outputMaps
+                outputMaps: outputMaps,
+                inputMaps: inputMaps,
+                modes: modes,
+                detectHolds: detectHolds
             )
         )
     }
@@ -555,9 +688,10 @@ public final class MenuViewModel {
         return MeterReading(rmsDb: MeterReading.dbfs(rms), peakDb: peakDb, holdDb: hold.update(peakDb: peakDb, at: now))
     }
 
-    private func meterRow(id: String, shortLabel: String, accessibilityLabel: String, reading: MeterReading) -> MeterRow {
+    private func meterRow(id: String, isInput: Bool, shortLabel: String, accessibilityLabel: String, reading: MeterReading) -> MeterRow {
         MeterRow(
             id: id,
+            isInput: isInput,
             shortLabel: shortLabel,
             accessibilityLabel: accessibilityLabel,
             reading: reading,
@@ -575,6 +709,10 @@ public final class MenuViewModel {
             l10n(.messageOutputMapOutOfRange, channelLabel(channel), l10n(Self.shortKey(role)), l10n.integer(UInt64(available)))
         case .outputMap(.duplicate(let first, let second, let channel)):
             l10n(.messageOutputMapDuplicate, l10n(Self.shortKey(first)), l10n(Self.shortKey(second)), channelLabel(channel))
+        case .inputMap(.outOfRange(let role, let channel, let available)):
+            l10n(.messageInputMapOutOfRange, channelLabel(channel), l10n(Self.shortKey(role)), l10n.integer(UInt64(available)))
+        case .inputMap(.duplicate(let first, let second, let channel)):
+            l10n(.messageInputMapDuplicate, l10n(Self.shortKey(first)), l10n(Self.shortKey(second)), channelLabel(channel))
         case .engine(let error):
             switch error {
             case .deviceNotFound: l10n(.errorDeviceNotFound)
@@ -608,6 +746,32 @@ public final class MenuViewModel {
         case .lfe: .channelShortLfe
         case .leftSurround: .channelShortLeftSurround
         case .rightSurround: .channelShortRightSurround
+        }
+    }
+
+    private static func shortKey(_ role: InputRole) -> L10nKey {
+        switch role {
+        case .left: .channelShortLeft
+        case .right: .channelShortRight
+        case .center: .channelShortCenter
+        case .lfe: .channelShortLfe
+        case .leftSurround: .channelShortLeftSurround
+        case .rightSurround: .channelShortRightSurround
+        case .leftBack: .channelShortLeftBack
+        case .rightBack: .channelShortRightBack
+        }
+    }
+
+    private static func longKey(_ role: InputRole) -> L10nKey {
+        switch role {
+        case .left: .channelLeft
+        case .right: .channelRight
+        case .center: .channelCenter
+        case .lfe: .channelLfe
+        case .leftSurround: .channelLeftSurround
+        case .rightSurround: .channelRightSurround
+        case .leftBack: .channelLeftBack
+        case .rightBack: .channelRightBack
         }
     }
 

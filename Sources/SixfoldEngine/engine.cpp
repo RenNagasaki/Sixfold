@@ -57,21 +57,25 @@ class SampleTimeTracker {
 public:
     static constexpr double kThresholdFrames = 0.5;
 
-    void observe(bool valid, double sampleTime, std::uint32_t frames, double secondsSinceStart) {
+    // Returns whether this cycle starts after a gap.
+    bool observe(bool valid, double sampleTime, std::uint32_t frames, double secondsSinceStart) {
         if (!valid) {
             haveReference_ = false;
-            return;
+            return false;
         }
+        bool gapped = false;
         if (haveReference_) {
             const double gap = sampleTime - expected_;
             if (std::fabs(gap) > kThresholdFrames) {
                 lastGapFrames_.store(gap, std::memory_order_relaxed);
                 lastGapSec_.store(secondsSinceStart, std::memory_order_relaxed);
                 discontinuities_.fetch_add(1, std::memory_order_release);
+                gapped = true;
             }
         }
         expected_ = sampleTime + static_cast<double>(frames);
         haveReference_ = true;
+        return gapped;
     }
 
     std::uint64_t discontinuities() const { return discontinuities_.load(std::memory_order_acquire); }
@@ -89,10 +93,13 @@ private:
 }
 
 struct Engine::ActiveRoute {
-    ActiveRoute(const RouteFormat& format, const UpmixParams& params) : maxBlock(format.maxBlockFrames) {
-        route.prepare(format, params);
-        inputLeft.assign(maxBlock, 0.0f);
-        inputRight.assign(maxBlock, 0.0f);
+    ActiveRoute(const RouteFormat& format, const UpmixParams& params, std::uint8_t wiredMask)
+        : maxBlock(format.maxBlockFrames) {
+        route.prepare(format, params, wiredMask);
+        input.assign(SF_INPUT_ROLES * maxBlock, 0.0f);
+        for (std::size_t role = 0; role < SF_INPUT_ROLES; ++role) {
+            inputRoles[role] = (wiredMask >> role) & 1u ? input.data() + role * maxBlock : nullptr;
+        }
         output.assign(Route::kChannelsOut * maxBlock, 0.0f);
         for (std::size_t c = 0; c < Route::kChannelsOut; ++c) {
             outputChannels[c] = output.data() + c * maxBlock;
@@ -101,13 +108,15 @@ struct Engine::ActiveRoute {
 
     Route route;
     std::size_t maxBlock;
-    ChannelLocation left;
-    ChannelLocation right;
+    std::array<ChannelLocation, SF_INPUT_ROLES> inputs{};
     std::array<ChannelLocation, SF_OUTPUT_CHANNELS> outputs{};
-    std::vector<float> inputLeft;
-    std::vector<float> inputRight;
+    std::vector<float> input;
+    std::array<float*, SF_INPUT_ROLES> inputRoles{};
     std::vector<float> output;
     std::array<float*, Route::kChannelsOut> outputChannels{};
+    // Audio-thread only: a cut seen in a cycle that could not hand it to the route.
+    bool pendingSeam = false;
+    bool pendingGap = false;
 
     std::optional<IOProcHandle> inputProc;
     std::optional<IOProcHandle> outputProc;
@@ -145,18 +154,25 @@ void Engine::onInputCycle(void* ctx, const IOCycle& cycle) {
     ActiveRoute& r = *static_cast<ActiveRoute*>(ctx);
     r.inputCallbacks.store(r.inputCallbacks.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
     r.inputRateScalar.store(cycle.rateScalar, std::memory_order_relaxed);
-    r.inputClock.observe(cycle.inputSampleTimeValid, cycle.inputSampleTime, cycle.frames,
-                         r.secondsSinceStart(cycle.nowSec));
+    const bool gap = r.inputClock.observe(cycle.inputSampleTimeValid, cycle.inputSampleTime, cycle.frames,
+                                          r.secondsSinceStart(cycle.nowSec));
+    bool seam = r.pendingSeam || gap;
     if (cycle.input == nullptr || cycle.frames == 0) {
+        r.pendingSeam = seam || cycle.input == nullptr;
         return;
     }
+    r.pendingSeam = false;
     const double rate = r.route.format().inputRate;
     for (std::size_t first = 0; first < cycle.frames; first += r.maxBlock) {
         const std::size_t frames = std::min<std::size_t>(r.maxBlock, cycle.frames - first);
-        copyChannel(*cycle.input, r.left, first, frames, r.inputLeft.data());
-        copyChannel(*cycle.input, r.right, first, frames, r.inputRight.data());
+        for (std::size_t role = 0; role < SF_INPUT_ROLES; ++role) {
+            if (r.inputRoles[role] != nullptr) {
+                copyChannel(*cycle.input, r.inputs[role], first, frames, r.inputRoles[role]);
+            }
+        }
         const double remaining = static_cast<double>(cycle.frames - first - frames);
-        r.route.push(r.inputLeft.data(), r.inputRight.data(), frames, cycle.nowSec - remaining / rate);
+        r.route.push(r.inputRoles.data(), frames, cycle.nowSec - remaining / rate, seam);
+        seam = false;
     }
 }
 
@@ -164,11 +180,14 @@ void Engine::onOutputCycle(void* ctx, const IOCycle& cycle) {
     ActiveRoute& r = *static_cast<ActiveRoute*>(ctx);
     r.outputCallbacks.store(r.outputCallbacks.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
     r.outputRateScalar.store(cycle.rateScalar, std::memory_order_relaxed);
-    r.outputClock.observe(cycle.outputSampleTimeValid, cycle.outputSampleTime, cycle.frames,
-                          r.secondsSinceStart(cycle.nowSec));
+    const bool gap = r.outputClock.observe(cycle.outputSampleTimeValid, cycle.outputSampleTime, cycle.frames,
+                                           r.secondsSinceStart(cycle.nowSec));
+    bool gapBefore = r.pendingGap || gap;
     if (cycle.output == nullptr) {
+        r.pendingGap = gapBefore;
         return;
     }
+    r.pendingGap = false;
     AudioBufferList& list = *cycle.output;
     for (UInt32 i = 0; i < list.mNumberBuffers; ++i) {
         if (list.mBuffers[i].mData != nullptr) {
@@ -178,7 +197,8 @@ void Engine::onOutputCycle(void* ctx, const IOCycle& cycle) {
     const double rate = r.route.format().outputRate;
     for (std::size_t first = 0; first < cycle.frames; first += r.maxBlock) {
         const std::size_t frames = std::min<std::size_t>(r.maxBlock, cycle.frames - first);
-        r.route.pull(r.outputChannels.data(), frames, cycle.nowSec + static_cast<double>(first) / rate);
+        r.route.pull(r.outputChannels.data(), frames, cycle.nowSec + static_cast<double>(first) / rate, gapBefore);
+        gapBefore = false;
         for (std::size_t c = 0; c < SF_OUTPUT_CHANNELS; ++c) {
             writeChannel(list, r.outputs[c], first, frames, r.outputChannels[c]);
         }
@@ -310,15 +330,31 @@ int32_t Engine::start(const SfRouteConfig& config) {
     smallMask_ = config.small_mask;
     crossoverHz_ = config.crossover_hz;
     lfeGainDb_ = config.lfe_gain_db;
+    mode_ = config.mode;
+    detectHoldSec_ = config.detect_hold_sec;
+
+    std::uint8_t wiredMask = Route::kStereoMask;
+    for (std::size_t i = 0; i < SF_INPUT_EXTRA_ROLES; ++i) {
+        if (config.input_extra[i] != SF_CHANNEL_NONE) {
+            wiredMask = static_cast<std::uint8_t>(wiredMask | (1u << (i + 2)));
+        }
+    }
 
     const std::size_t maxBlock = std::clamp<std::size_t>(std::max(inputRange->max, outputRange->max), 1,
                                                          Route::kMaxBlockFrames);
     const RouteFormat format{input->nominalRate, output->nominalRate, maxBlock, config.safety_ms};
-    auto route = std::make_unique<ActiveRoute>(format, params());
+    auto route = std::make_unique<ActiveRoute>(format, params(), wiredMask);
+    route->route.setMode(static_cast<RouteMode>(mode_));
+    route->route.setDetectHold(detectHoldSec_);
     const std::vector<ChannelLocation> inputLocations = mapChannels(input->inputStreams);
     const std::vector<ChannelLocation> outputLocations = mapChannels(output->outputStreams);
-    route->left = inputLocations[config.input_left];
-    route->right = inputLocations[config.input_right];
+    route->inputs[0] = inputLocations[config.input_left];
+    route->inputs[1] = inputLocations[config.input_right];
+    for (std::size_t i = 0; i < SF_INPUT_EXTRA_ROLES; ++i) {
+        if (config.input_extra[i] != SF_CHANNEL_NONE) {
+            route->inputs[i + 2] = inputLocations[config.input_extra[i]];
+        }
+    }
     for (std::size_t c = 0; c < SF_OUTPUT_CHANNELS; ++c) {
         route->outputs[c] = outputLocations[config.output_map[c]];
     }
@@ -406,6 +442,28 @@ int32_t Engine::setTestTone(int32_t channel) {
     return SF_OK;
 }
 
+int32_t Engine::setMode(int32_t mode) {
+    if (validateMode(mode) != SF_OK) {
+        return SF_ERR_INVALID_ARGUMENT;
+    }
+    mode_ = mode;
+    if (route_) {
+        route_->route.setMode(static_cast<RouteMode>(mode));
+    }
+    return SF_OK;
+}
+
+int32_t Engine::setDetectHold(float seconds) {
+    if (validateDetectHold(seconds) != SF_OK) {
+        return SF_ERR_INVALID_ARGUMENT;
+    }
+    detectHoldSec_ = seconds;
+    if (route_) {
+        route_->route.setDetectHold(seconds);
+    }
+    return SF_OK;
+}
+
 void Engine::getStats(SfStats& stats) {
     std::memset(&stats, 0, sizeof(stats));
     Phase phase;
@@ -457,6 +515,12 @@ void Engine::getStats(SfStats& stats) {
     stats.last_output_gap_frames = route_->outputClock.lastGapFrames();
     stats.last_input_gap_sec = route_->inputClock.lastGapSec();
     stats.last_output_gap_sec = route_->outputClock.lastGapSec();
+    stats.input_format = static_cast<int32_t>(r.inputFormat);
+    stats.active_mode = static_cast<int32_t>(r.activeMode);
+    stats.mode_switches = r.modeSwitches;
+    stats.input_seam_fades = r.inputSeamFades;
+    stats.output_gap_fades = r.outputGapFades;
+    stats.input_seams_skipped = r.inputSeamsSkipped;
 }
 
 void Engine::getMeters(SfMeters& meters) {
@@ -470,6 +534,10 @@ void Engine::getMeters(SfMeters& meters) {
     for (std::size_t c = 0; c < 2; ++c) {
         meters.input_peak[c] = input.peak[c];
         meters.input_rms[c] = input.rms[c];
+    }
+    for (std::size_t i = 0; i < SF_INPUT_EXTRA_ROLES; ++i) {
+        meters.input_extra_peak[i] = input.peak[i + 2];
+        meters.input_extra_rms[i] = input.rms[i + 2];
     }
     for (std::size_t c = 0; c < SF_OUTPUT_CHANNELS; ++c) {
         meters.output_peak[c] = output.peak[c];

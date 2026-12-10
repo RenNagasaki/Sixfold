@@ -21,3 +21,36 @@ Root: [CLAUDE.md](../../CLAUDE.md).
 - Bass management: LR4 crossover per small channel (`small_mask`), LFE = LFE gain * sum of the low-passes.
 - Test tone: 1 kHz (LFE 50 Hz) sine at 0.1 RMS, 20 ms fades, replaces the program on all outputs.
 - Parameter smoothing: `SmoothedValue` tau 5 ms. Fades: raised cosine.
+
+## Multichannel (M2)
+- Roles L R C LFE Ls Rs Lb Rb (index 0..7, `InputRole`); `Route::prepare(format, params, wiredMask)` (L/R always
+  wired). Ring, resampler and input meter carry only the wired roles (2..8 planar slots in role order).
+  `readMeters` returns the input snapshot indexed by role (channels = highest wired role + 1, unwired 0).
+- `InputFormatDetector` (input thread, raw input before the ring): window = max(pushed chunk, 10 ms), active =
+  sample peak >= 1e-4; 5.1 group C LFE Ls Rs, 7.1 group Lb Rb; attack 20 ms of consecutive active windows; release
+  after the hold (5..60 s, default 10 s, atomic, applies to frames already counted) of windows with the group
+  inactive and a wired role outside it active; total-silence windows neither count nor reset. `InputFormat`
+  values match `SfInputFormat`.
+- `Passthrough`: L R C LFE copied (memcpy), Ls' = g*Ls + f*Lb, Rs' = g*Rs + f*Rb, (g, f) ramps (1, 0) <->
+  (0.70710678, 0.70710678) over 50 ms raised cosine on detected 7.1. The stage is bit-exact (identity) while
+  the fold is settled off; end to end the route is transparent within 1e-4 (measured about 1e-7 at drift 0),
+  not bit-exact, because the drift resampler stays in the route.
+- Rendering: upmix (on L/R) and passthrough run every block; output = a*upmix + (1-a)*passthrough, `a` a 100 ms
+  complementary raised-cosine `Fade`; settled = the active branch is rendered straight into the output. Target =
+  forced mode, or in auto passthrough while 5.1/7.1 is detected. A new target during a crossfade reverses over
+  the frames already elapsed (Fade semantics). Priming (also after an underrun) snaps crossfade and fold, no
+  switch counted. Mode is an atomic applied at output block start; `RouteStats::crossfadeStartFrame` is the
+  output frame (counted from prepare) where the last crossfade started. Test tone still replaces both after the mix.
+- Input seams (`SeamQueue`, 16 entries, wait-free, overflow drops the oldest): `push(..., seamBefore)` and an
+  overrun short write (at the cut) enqueue the written-frame position. `SeamDip` on the output thread, applied to
+  the input frames after the ring read and before the resampler: fall 2.5 ms ending at the seam (shortened to the
+  frames still unprocessed when the seam is seen; 32/32 blocks with safety 0 give about 34 frames), rise 2.5 ms
+  after it; seams closer than 5 ms share one dip (0 in between), each counted. Seams behind the read position
+  (priming trim, warm-up, discards, priming after an underrun) count as skipped. The seams are fetched after the
+  ring read, so a seam is always visible before the frames after it.
+- Excess discard as a seam: fall over min(2.5 ms, block input) frames, discard min(surplus, available - input
+  needed for the block at the max ratio), rise; it waits for the next block while a dip runs or a seam lies in
+  the fall frames. Counted in `excessDiscards` and as one seam fade.
+- Output gap: `pull(..., gapBefore)` fades the block in over 2.5 ms (separate multiplicative `Fade`); no-op while
+  priming or after the stop fade.
+- Measured (core tests): pull with 8 roles at 32-frame blocks about 6 us mean, 50 us max (block 667 us).

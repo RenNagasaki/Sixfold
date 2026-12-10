@@ -1,6 +1,6 @@
 # Sixfold documentation
 
-As of: 2026-12-09
+As of: 2026-12-10
 
 Documentation lives in the repo and is derived from the code. When code and this page disagree, the code
 wins and this page is fixed in the same change.
@@ -20,10 +20,16 @@ wins and this page is fixed in the same change.
 
 ```mermaid
 flowchart LR
-    In[Input device<br/>virtual, 2-8 ch] -- input IOProc --> Ring[Ring buffer<br/>+ fill estimator]
-    Ring -- output IOProc --> Res[Drift resampler]
+    In[Input device<br/>virtual, 2-8 ch] -- input IOProc --> Det[Format detector]
+    Det --> Ring[Ring buffer<br/>+ fill estimator]
+    Ring -- output IOProc --> Dip[Seam dip]
+    Dip --> Res[Drift resampler]
     Res --> Up[Upmix + bass management]
-    Up --> Fade[Test tone / fades / meters]
+    Res --> Pass[Passthrough + 7.1 fold]
+    Up --> Mix[Mode crossfade]
+    Pass --> Mix
+    Det -. format .-> Mix
+    Mix --> Fade[Test tone / fades / meters]
     Fade --> Out[Output device<br/>6 of 2-8 ch]
     Ctl[Drift controller] -. ratio .-> Res
     Ring -. fill .-> Ctl
@@ -43,8 +49,11 @@ flowchart LR
 - **Build:** SwiftPM for app and core; the C++ core also builds standalone with CMake (reuse for AU/driver).
 - **Upmix:** two latency modes. Video (time-domain matrix, about 24 ms internal at 512 buffers) first;
   music mode (STFT primary-ambient extraction, ~50-100 ms) in M5.
-- Real multichannel input (signal on C/LFE/rears) is detected and passed through bit-exact, with manual
-  override (M2).
+- Real multichannel input (signal on C/LFE/rears, up to 8 input roles L R C LFE Ls Rs Lb Rb) is detected
+  (-80 dBFS, 20 ms attack, hold 5-60 s) and passed through, 7.1 folded to 5.1 at -3 dB, with a manual override
+  per input device (M2). The passthrough stage is bit-exact (identity); end to end it is transparent within 1e-4
+  because the drift resampler stays in the route. Upmix and passthrough crossfade over 100 ms; input seams
+  (device gaps, overruns, discards) are dipped, output gaps faded in.
 - Sample rate follows the device. Devices stay running continuously; every transition fades (users hear
   clicks when a source starts with other routing tools).
 - **Verification without a hardware loopback cable:** per-channel test signals, meters, internal counters,
@@ -55,11 +64,12 @@ flowchart LR
 
 **SixfoldCore** (`Sources/SixfoldCore/`): C++20 DSP building blocks without any OS dependency: SPSC ring
 buffer, polyphase drift resampler, fill estimator, PI drift controller, biquad and LR4 crossover, time-domain
-upmix, test tone, meter, smoothed values, fades, and `Route`, which ties them into one input -> output path.
+upmix, input format detector, passthrough stage with 7.1 fold, seam queue and dip, test tone, meter,
+smoothed values, fades, and `Route`, which ties them into one input -> output path.
 
 **SixfoldEngine** (`Sources/SixfoldEngine/`): runs one route on CoreAudio. A `DeviceBackend` interface
 (real: `CoreAudioBackend`, tests: `FakeBackend`) hides the HAL; the engine validates the configuration,
-maps the six roles to device channels, starts one IOProc per device, watches device properties and
+maps the input roles (L R C LFE Ls Rs Lb Rb) and the six output roles to device channels, starts one IOProc per device, watches device properties and
 exposes everything through the C API `sixfold_engine.h`.
 
 **SixfoldKit** (`Sources/SixfoldKit/`): Swift layer: `CoreRouteEngine` wraps the C API, `AudioDeviceCatalog`
@@ -72,9 +82,11 @@ lists devices, `RouteSettingsStore` persists settings per device UID, `CsvSoakLo
 
 ## Data flows
 
-1. Audio: input IOProc -> deinterleave the chosen input pair -> ring buffer; output IOProc -> resampler
-   (ratio from the drift controller) -> upmix and bass management -> test tone, fades, meters -> output
-   map -> device output channels.
+1. Audio: input IOProc -> deinterleave the wired input roles -> format detector -> ring buffer (seams from
+   device gaps, cycles without data and overruns queued); output IOProc -> seam dip -> resampler (ratio from
+   the drift controller) -> upmix with bass management and passthrough with 7.1 fold in parallel -> mode
+   crossfade (auto: passthrough while 5.1/7.1 is detected) -> test tone, fades, output-gap fade-in, meters ->
+   output map -> device output channels.
 2. Clock: both IOProcs report their callback time to the fill estimator; the drift controller turns the
    timestamp-corrected fill into a resampler ratio, frozen while priming or while the input stalls.
 3. Control: menu -> `MenuViewModel` -> `CoreRouteEngine` -> `sf_engine_*` (main thread) -> engine ->
@@ -93,6 +105,8 @@ lists devices, `RouteSettingsStore` persists settings per device UID, `CsvSoakLo
 | Resampler | `Sources/SixfoldCore/resampler.cpp` |
 | Drift control | `Sources/SixfoldCore/drift_controller.cpp`, `Sources/SixfoldCore/fill_estimator.cpp` |
 | Upmix and bass management | `Sources/SixfoldCore/upmix.cpp`, `Sources/SixfoldCore/crossover.cpp` |
+| Format detection, passthrough, seam dip | `Sources/SixfoldCore/input_format_detector.cpp`, `passthrough.cpp`, `seam_dip.cpp` |
+| Input map, mode and hold per input UID | `Sources/SixfoldKit/RouteTypes.swift`, `Sources/SixfoldKit/RouteSettingsStore.swift` |
 | Engine life cycle, listeners, discontinuity counters | `Sources/SixfoldEngine/engine.cpp` |
 | CoreAudio access | `Sources/SixfoldEngine/coreaudio_backend.cpp` |
 | Config validation | `Sources/SixfoldEngine/validation.cpp` |

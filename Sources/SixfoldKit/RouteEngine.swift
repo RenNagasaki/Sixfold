@@ -7,6 +7,8 @@ public protocol RouteEngine: AnyObject {
     func setIntensity(_ intensity: Float) throws(EngineError)
     func setBassManagement(smallSpeakers: SpeakerMask, crossoverHz: Float, lfeGainDb: Float) throws(EngineError)
     func setTestTone(_ channel: OutputChannel?) throws(EngineError)
+    func setMode(_ mode: RouteMode) throws(EngineError)
+    func setDetectHold(_ seconds: Float) throws(EngineError)
     func stats() throws(EngineError) -> RouteStats
     func meters() throws(EngineError) -> RouteMeters
 }
@@ -46,6 +48,14 @@ public final class CoreRouteEngine: RouteEngine {
 
     public func setTestTone(_ channel: OutputChannel?) throws(EngineError) {
         try EngineError.check(sf_engine_set_test_tone(handle, Int32(channel?.rawValue ?? -1)))
+    }
+
+    public func setMode(_ mode: RouteMode) throws(EngineError) {
+        try EngineError.check(sf_engine_set_mode(handle, mode.rawValue))
+    }
+
+    public func setDetectHold(_ seconds: Float) throws(EngineError) {
+        try EngineError.check(sf_engine_set_detect_hold(handle, seconds))
     }
 
     public func stats() throws(EngineError) -> RouteStats {

@@ -1,3 +1,4 @@
+import AppKit
 import SixfoldKit
 import SwiftUI
 
@@ -10,6 +11,10 @@ struct MenuContentView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             header
+            Text(model.statusLine)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .accessibilityAddTraits(.updatesFrequently)
             if let message = model.messageText {
                 Label(message, systemImage: "exclamationmark.triangle")
                     .font(.callout)
@@ -17,8 +22,36 @@ struct MenuContentView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             Divider()
+            ScrollView(.vertical) {
+                scrollableSections
+                    .padding(.trailing, 4)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { scrollContentHeight = $0 }
+            }
+            .frame(height: min(scrollContentHeight, maxScrollHeight))
+            Divider()
+            footer
+        }
+        .padding(14)
+        .frame(width: 360)
+        .onAppear { model.setMenuVisible(true) }
+        .onDisappear { model.setMenuVisible(false) }
+    }
+
+    @State private var scrollContentHeight: CGFloat = 0
+
+    // A MenuBarExtra window never scrolls by itself; header and footer stay visible, the rest scrolls.
+    private var maxScrollHeight: CGFloat {
+        let screen = NSScreen.main?.visibleFrame.height ?? 800
+        return max(200, screen - 260)
+    }
+
+    private var scrollableSections: some View {
+        VStack(alignment: .leading, spacing: 12) {
             routeSection
+            inputMapSection
             outputMapSection
+            Divider()
+            modeSection
             Divider()
             soundSection
             Divider()
@@ -27,13 +60,7 @@ struct MenuContentView: View {
             metersSection
             Divider()
             countersSection
-            Divider()
-            footer
         }
-        .padding(14)
-        .frame(width: 360)
-        .onAppear { model.setMenuVisible(true) }
-        .onDisappear { model.setMenuVisible(false) }
     }
 
     private var header: some View {
@@ -60,16 +87,6 @@ struct MenuContentView: View {
                 deviceOptions(model.inputOptions)
             }
             .accessibilityLabel(l10n(.inputDevice))
-            Picker(l10n(.inputChannels), selection: Binding(
-                get: { model.selectedPair },
-                set: { model.selectPair($0) }
-            )) {
-                ForEach(model.channelPairOptions, id: \.self) { pair in
-                    Text(pair.label).tag(pair)
-                }
-            }
-            .disabled(model.channelPairOptions.isEmpty)
-            .accessibilityLabel(l10n(.inputChannels))
             Picker(l10n(.outputDevice), selection: Binding(
                 get: { model.selectedOutputUID },
                 set: { model.selectOutput(uid: $0) }
@@ -80,6 +97,87 @@ struct MenuContentView: View {
         }
         .formStyle(.columns)
         .disabled(model.isRouteActive)
+    }
+
+    private var inputMapSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(l10n(.inputChannels))
+                Spacer()
+                Text(l10n(.outputStartingAt)).foregroundStyle(.secondary)
+                Picker(l10n(.inputFirstChannel), selection: Binding(
+                    get: { model.inputContiguousStart },
+                    set: { if let first = $0 { model.setFirstInputChannel(first) } }
+                )) {
+                    Text(l10n(.outputMapCustom)).tag(UInt32?.none)
+                    ForEach(model.inputFirstChannelOptions, id: \.self) { first in
+                        Text(model.channelLabel(first)).tag(Optional(first))
+                    }
+                }
+                .labelsHidden()
+                .fixedSize()
+                .accessibilityLabel(l10n(.inputFirstChannel))
+            }
+            DisclosureGroup(l10n(.outputAssign)) {
+                Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 4) {
+                    ForEach(Array(stride(from: 0, to: InputRole.allCases.count, by: 2)), id: \.self) { first in
+                        GridRow { inputPickers(InputRole.allCases[first..<first + 2]) }
+                    }
+                }
+                .padding(.top, 4)
+            }
+            if let hint = model.inputMapHint, hint != model.messageText {
+                Text(hint)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .disabled(!model.canEditInputMap)
+    }
+
+    @ViewBuilder
+    private func inputPickers(_ roles: ArraySlice<InputRole>) -> some View {
+        ForEach(roles) { role in
+            Text(model.shortName(role)).foregroundStyle(.secondary)
+            Picker(model.inputChannelLabel(role), selection: Binding(
+                get: { model.inputMap[role] },
+                set: { model.setInputChannel(role, to: $0) }
+            )) {
+                if !role.isRequired {
+                    Text(l10n(.inputNotUsed)).tag(UInt32?.none)
+                }
+                ForEach(model.inputChannelOptions, id: \.self) { channel in
+                    Text(model.channelLabel(channel)).tag(Optional(channel))
+                }
+            }
+            .labelsHidden()
+            .fixedSize()
+            .accessibilityLabel(model.inputChannelLabel(role))
+        }
+    }
+
+    private var modeSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Picker(l10n(.mode), selection: Binding(
+                get: { model.mode },
+                set: { model.setMode($0) }
+            )) {
+                ForEach(RouteMode.allCases) { mode in
+                    Text(model.modeLabel(mode)).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .accessibilityLabel(l10n(.mode))
+            Stepper(value: Binding(
+                get: { Double(model.detectHold) },
+                set: { model.setDetectHold(Float($0)) }
+            ), in: Double(RouteSettings.detectHoldRange.lowerBound)...Double(RouteSettings.detectHoldRange.upperBound), step: 1) {
+                Text(l10n(.formatLabeled, l10n(.detectHold), model.detectHoldText))
+            }
+            .accessibilityLabel(l10n(.detectHold))
+            .accessibilityValue(model.detectHoldText)
+        }
     }
 
     private var outputMapSection: some View {
@@ -178,6 +276,12 @@ struct MenuContentView: View {
             }
             .pickerStyle(.segmented)
             .accessibilityLabel(l10n(.crossover))
+            if let note = model.bassManagementNote {
+                Text(note)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 
@@ -207,9 +311,9 @@ struct MenuContentView: View {
     private var metersSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(l10n(.levels)).font(.subheadline.weight(.semibold))
-            HStack(alignment: .bottom, spacing: 10) {
+            HStack(alignment: .bottom, spacing: 6) {
                 ForEach(Array(model.meterRows.enumerated()), id: \.element.id) { index, row in
-                    if index == 2 {
+                    if index > 0, !row.isInput, model.meterRows[index - 1].isInput {
                         Divider().frame(height: 72)
                     }
                     MeterBar(row: row)

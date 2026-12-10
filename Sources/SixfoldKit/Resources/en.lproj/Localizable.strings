@@ -2,6 +2,9 @@
 
 "menu.input.device" = "Input device";
 "menu.input.channels" = "Input channels";
+"menu.input.firstChannel" = "First input channel";
+"menu.input.channelFor" = "Input channel for %@";
+"menu.input.notUsed" = "Not used";
 "menu.output.device" = "Output device";
 "menu.output.channels" = "Output channels";
 "menu.output.startingAt" = "starting at";
@@ -20,6 +23,20 @@
 "menu.bass.center" = "Center";
 "menu.bass.surrounds" = "Surround Ls/Rs";
 "menu.bass.crossover" = "Crossover";
+"menu.bass.upmixOnly" = "Bass management applies to the upmix only; passthrough is not changed.";
+"menu.mode" = "Mode";
+"menu.mode.auto" = "Auto";
+"menu.mode.upmix" = "Upmix";
+"menu.mode.passthrough" = "Passthrough";
+"menu.mode.hold" = "Stereo hold time";
+"status.running" = "Input: %1$@ - %2$@ (%3$@)";
+"status.notRunning" = "Not running";
+"status.setting.auto" = "auto";
+"status.setting.manual" = "manual";
+"inputFormat.none" = "No signal";
+"inputFormat.stereo" = "Stereo";
+"inputFormat.5_1" = "5.1";
+"inputFormat.7_1" = "7.1";
 "menu.testtone" = "Test tone";
 "menu.testtone.off" = "Off";
 "menu.testtone.channel" = "Test tone %@";
@@ -37,12 +54,16 @@
 "channel.lfe" = "LFE";
 "channel.leftSurround" = "left surround";
 "channel.rightSurround" = "right surround";
+"channel.leftBack" = "7 left (back or side)";
+"channel.rightBack" = "8 right (back or side)";
 "channel.short.left" = "L";
 "channel.short.right" = "R";
 "channel.short.center" = "C";
 "channel.short.lfe" = "LFE";
 "channel.short.leftSurround" = "Ls";
 "channel.short.rightSurround" = "Rs";
+"channel.short.leftBack" = "7";
+"channel.short.rightBack" = "8";
 
 "counter.state" = "State";
 "counter.fill" = "Fill / target";
@@ -55,6 +76,10 @@
 "counter.latency" = "Internal latency";
 "counter.inputGaps" = "Input gaps";
 "counter.outputGaps" = "Output gaps";
+"counter.modeSwitches" = "Mode switches";
+"counter.seamFades" = "Input seams smoothed";
+"counter.seamsSkipped" = "Input seams skipped";
+"counter.gapFades" = "Output gap fade-ins";
 
 "state.idle" = "Stopped";
 "state.priming" = "Buffering";
@@ -71,6 +96,7 @@
 "format.dbfs" = "%@ dBFS";
 "format.percent" = "%@ %%";
 "format.gaps" = "%@ (last %@ frames at %@ s)";
+"format.seconds" = "%@ s";
 "format.unavailable" = "-";
 
 "message.microphoneDenied" = "Microphone access is denied, so Sixfold only receives silence. Allow Sixfold in System Settings > Privacy & Security > Microphone.";
@@ -80,6 +106,8 @@
 "message.soakLogFailed" = "The soak log could not be written.";
 "message.outputMap.outOfRange" = "Output channel %@ for %@ does not exist on this device; it has %@ output channels.";
 "message.outputMap.duplicate" = "%@ and %@ both use output channel %@. Give each speaker its own channel.";
+"message.inputMap.outOfRange" = "Input channel %@ for %@ does not exist on this device; it has %@ input channels.";
+"message.inputMap.duplicate" = "%@ and %@ both use input channel %@. Give each role its own channel or set it to Not used.";
 
 "error.deviceNotFound" = "The device was not found or is no longer available.";
 "error.channelOutOfRange" = "The selected channels do not exist on the device.";

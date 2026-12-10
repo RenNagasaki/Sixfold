@@ -1,8 +1,9 @@
 # Sixfold
 <!-- developer-index: v1 -->
-As of: 2026-12-09
+As of: 2026-12-10
 
-- Product: open-source macOS menu bar app that upmixes stereo to 5.1 in real time (AGPL-3.0).
+- Product: open-source macOS menu bar app that upmixes stereo to 5.1 in real time and passes real 5.1/7.1
+  input through (auto-detected, manual override) (AGPL-3.0).
 - Users: people who route desktop audio through virtual devices (Loopback, BlackHole) to a 5.1 interface.
 - Stack: C++20 DSP core and engine (CMake + SwiftPM), Swift (tools 6.0) / SwiftUI app, macOS 14.2+, arm64.
 - System boundary: CoreAudio HAL only (device list, IOProcs, property listeners); no network, no per-app capture.
@@ -60,8 +61,11 @@ Tests: `Tests/CoreTests`, `Tests/EngineTests` (doctest, vendored in `ThirdParty/
 - The 1 ms callback-jitter drift test only meets 5 ppm from 30 s on: physical limit of the fill noise.
 
 Recipes (change type -> artifact chain):
-- New DSP stage: `Sources/SixfoldCore` unit + header -> `CMakeLists.txt` source list -> `Tests/CoreTests`
-  test (incl. zero-allocation check) -> wire into `route.cpp` -> `Sources/SixfoldCore/CLAUDE.md` constants.
+- New DSP stage: `Sources/SixfoldCore` unit + header (sources and tests are globbed by CMake; reconfigure picks
+  them up) -> `Tests/CoreTests` test (incl. zero-allocation check) -> wire into `route.cpp` ->
+  `Sources/SixfoldCore/CLAUDE.md` constants.
+- New input role path: role index in `SF_INPUT_ROLES` order -> `Route` wired mask / detector groups ->
+  engine channel locations -> Kit `InputRole`/`InputChannelMap` -> menu picker + strings.
 - New engine parameter: append to `SfRouteConfig`/setter in `sixfold_engine.h` -> `validation.cpp` ->
   `engine.cpp`/`c_api.cpp` -> `Tests/EngineTests` -> Kit `RouteTypes`/`RouteEngine` -> settings store ->
   menu UI + `Localizable.strings` (en, de) -> Kit tests.

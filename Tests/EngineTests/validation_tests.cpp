@@ -6,6 +6,7 @@
 #include <CoreAudio/CoreAudioTypes.h>
 
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <optional>
 
@@ -13,7 +14,9 @@ using sixfold::engine::DeviceDescription;
 using sixfold::engine::float32Stream;
 using sixfold::engine::StreamDescription;
 using sixfold::engine::validateBassManagement;
+using sixfold::engine::validateDetectHold;
 using sixfold::engine::validateIntensity;
+using sixfold::engine::validateMode;
 using sixfold::engine::validateRoute;
 using sixfold::engine::validateSafetyMs;
 using sixfold::engine::validateTestTone;
@@ -312,5 +315,143 @@ TEST_CASE("precedence: a parameter range error wins over everything device relat
     f.config.safety_ms = -1.0f;
     f.config.input_left = 9;
     f.input.reset();
+    CHECK(f.validate() == SF_ERR_INVALID_ARGUMENT);
+}
+
+TEST_CASE("sf_route_config_default leaves the extra roles unwired, mode auto and a 10 s hold") {
+    SfRouteConfig config;
+    std::memset(&config, 0x5a, sizeof(config));
+    sf_route_config_default(&config);
+    for (std::uint32_t channel : config.input_extra) {
+        CHECK(channel == SF_CHANNEL_NONE);
+    }
+    CHECK(config.mode == SF_MODE_AUTO);
+    CHECK(config.detect_hold_sec == 10.0f);
+    CHECK(config.input_left == 0);
+    CHECK(config.input_right == 1);
+}
+
+TEST_CASE("mode range 0..2") {
+    CHECK(validateMode(SF_MODE_AUTO) == SF_OK);
+    CHECK(validateMode(SF_MODE_UPMIX) == SF_OK);
+    CHECK(validateMode(SF_MODE_PASSTHROUGH) == SF_OK);
+    CHECK(validateMode(-1) == SF_ERR_INVALID_ARGUMENT);
+    CHECK(validateMode(3) == SF_ERR_INVALID_ARGUMENT);
+
+    Fixture f;
+    f.config.mode = 3;
+    CHECK(f.validate() == SF_ERR_INVALID_ARGUMENT);
+    f.config.mode = -1;
+    CHECK(f.validate() == SF_ERR_INVALID_ARGUMENT);
+    f.config.mode = SF_MODE_PASSTHROUGH;
+    CHECK(f.validate() == SF_OK);
+}
+
+TEST_CASE("detect hold range 5..60 s, NaN and infinity rejected") {
+    CHECK(validateDetectHold(5.0f) == SF_OK);
+    CHECK(validateDetectHold(60.0f) == SF_OK);
+    CHECK(validateDetectHold(4.9f) == SF_ERR_INVALID_ARGUMENT);
+    CHECK(validateDetectHold(60.1f) == SF_ERR_INVALID_ARGUMENT);
+    CHECK(validateDetectHold(kNaN) == SF_ERR_INVALID_ARGUMENT);
+    CHECK(validateDetectHold(std::numeric_limits<float>::infinity()) == SF_ERR_INVALID_ARGUMENT);
+    CHECK(validateDetectHold(-std::numeric_limits<float>::infinity()) == SF_ERR_INVALID_ARGUMENT);
+
+    Fixture f;
+    f.config.detect_hold_sec = 60.1f;
+    CHECK(f.validate() == SF_ERR_INVALID_ARGUMENT);
+    f.config.detect_hold_sec = kNaN;
+    CHECK(f.validate() == SF_ERR_INVALID_ARGUMENT);
+    f.config.detect_hold_sec = 5.0f;
+    CHECK(f.validate() == SF_OK);
+}
+
+TEST_CASE("precedence: a bad mode or hold wins over a missing device") {
+    Fixture mode;
+    mode.config.mode = 7;
+    mode.input.reset();
+    CHECK(mode.validate() == SF_ERR_INVALID_ARGUMENT);
+
+    Fixture hold;
+    hold.config.detect_hold_sec = 4.0f;
+    hold.output.reset();
+    CHECK(hold.validate() == SF_ERR_INVALID_ARGUMENT);
+}
+
+TEST_CASE("extra input roles up to the last device channel are valid, one beyond is out of range") {
+    Fixture f;
+    f.input->inputStreams = {float32Stream(8, true)};
+    for (std::uint32_t i = 0; i < SF_INPUT_EXTRA_ROLES; ++i) {
+        f.config.input_extra[i] = i + 2;
+    }
+    CHECK(f.validate() == SF_OK);
+
+    f.config.input_extra[5] = 8;
+    CHECK(f.validate() == SF_ERR_CHANNEL_OUT_OF_RANGE);
+    f.config.input_extra[5] = SF_CHANNEL_NONE;
+    f.config.input_extra[0] = 8;
+    CHECK(f.validate() == SF_ERR_CHANNEL_OUT_OF_RANGE);
+}
+
+TEST_CASE("SF_CHANNEL_NONE is never out of range, also on a one-channel device") {
+    Fixture f;
+    f.input->inputStreams = {float32Stream(1, true)};
+    f.config.input_right = 0;
+    CHECK(f.validate() == SF_OK);
+}
+
+TEST_CASE("an extra role on the channel of L, of R or of another extra is an invalid argument") {
+    Fixture left;
+    left.input->inputStreams = {float32Stream(8, true)};
+    left.config.input_extra[0] = 0;
+    CHECK(left.validate() == SF_ERR_INVALID_ARGUMENT);
+
+    Fixture right;
+    right.input->inputStreams = {float32Stream(8, true)};
+    right.config.input_extra[5] = 1;
+    CHECK(right.validate() == SF_ERR_INVALID_ARGUMENT);
+
+    Fixture extras;
+    extras.input->inputStreams = {float32Stream(8, true)};
+    extras.config.input_extra[1] = 4;
+    extras.config.input_extra[4] = 4;
+    CHECK(extras.validate() == SF_ERR_INVALID_ARGUMENT);
+    extras.config.input_extra[4] = 5;
+    CHECK(extras.validate() == SF_OK);
+
+    Fixture mono;
+    mono.input->inputStreams = {float32Stream(8, true)};
+    mono.config.input_right = 0;
+    mono.config.input_extra[0] = 2;
+    CHECK(mono.validate() == SF_OK);
+}
+
+TEST_CASE("an extra role in a non-float32 stream is unsupported") {
+    Fixture f;
+    f.input->inputStreams = {float32Stream(2, true), int16Stream(2)};
+    CHECK(f.validate() == SF_OK);
+    f.config.input_extra[0] = 3;
+    CHECK(f.validate() == SF_ERR_FORMAT_UNSUPPORTED);
+}
+
+TEST_CASE("precedence: a missing device wins over an extra role out of range") {
+    Fixture f;
+    f.config.input_extra[2] = 50;
+    f.input.reset();
+    CHECK(f.validate() == SF_ERR_DEVICE_NOT_FOUND);
+}
+
+TEST_CASE("precedence: an extra role out of range wins over duplicates and an unsupported format") {
+    Fixture f;
+    f.input->inputStreams = {int16Stream(4)};
+    f.config.input_extra[0] = 0;
+    f.config.input_extra[1] = 4;
+    f.config.output_map[0] = 1;
+    CHECK(f.validate() == SF_ERR_CHANNEL_OUT_OF_RANGE);
+}
+
+TEST_CASE("precedence: a duplicate extra role wins over an unsupported format") {
+    Fixture f;
+    f.input->inputStreams = {int16Stream(4)};
+    f.config.input_extra[0] = 1;
     CHECK(f.validate() == SF_ERR_INVALID_ARGUMENT);
 }

@@ -11,7 +11,7 @@ public protocol SoakLogger: AnyObject {
 @MainActor
 public final class CsvSoakLogger: SoakLogger {
     public static let header =
-        "timestamp,state,input_rate,output_rate,input_buffer,output_buffer,fill_frames,target_fill_frames,ratio,drift_ppm,underruns,overruns,excess_discards,input_overloads,output_overloads,input_rate_scalar,output_rate_scalar,internal_latency_ms,input_discontinuities,output_discontinuities,last_input_gap_frames,last_output_gap_frames"
+        "timestamp,state,input_rate,output_rate,input_buffer,output_buffer,fill_frames,target_fill_frames,ratio,drift_ppm,underruns,overruns,excess_discards,input_overloads,output_overloads,input_rate_scalar,output_rate_scalar,internal_latency_ms,input_discontinuities,output_discontinuities,last_input_gap_frames,last_output_gap_frames,input_format,active_mode,mode_switches,input_seam_fades,input_seams_skipped,output_gap_fades"
     public static let interval: TimeInterval = 10
     // Poll ticks jitter around the interval; half a 1 s poll keeps one line per interval.
     private static let dueTolerance: TimeInterval = 0.5
@@ -26,7 +26,7 @@ public final class CsvSoakLogger: SoakLogger {
     private let clock: WallClock
     private var handle: FileHandle?
     private var nextDue: Date?
-    private var lastDiscontinuities: (input: UInt64, output: UInt64) = (0, 0)
+    private var lastEventCounters: [UInt64] = []
     public private(set) var fileURL: URL?
 
     public init(directory: URL, clock: WallClock) {
@@ -48,7 +48,7 @@ public final class CsvSoakLogger: SoakLogger {
         try write(Self.header)
         try write(Self.line(stats, at: now))
         nextDue = now.addingTimeInterval(Self.interval)
-        lastDiscontinuities = (stats.inputDiscontinuities, stats.outputDiscontinuities)
+        lastEventCounters = Self.eventCounters(stats)
         return url
     }
 
@@ -59,19 +59,23 @@ public final class CsvSoakLogger: SoakLogger {
         nextDue = nil
     }
 
-    /// Writes a line every interval, and at once when a sample-time discontinuity counter increased.
+    /// Writes a line every interval, and at once when a discontinuity, mode switch or seam/gap fade counter increased.
     public func record(_ stats: RouteStats) throws {
         guard handle != nil, var due = nextDue, stats.state.isActive else { return }
-        let gapsGrew = stats.inputDiscontinuities > lastDiscontinuities.input
-            || stats.outputDiscontinuities > lastDiscontinuities.output
-        lastDiscontinuities = (stats.inputDiscontinuities, stats.outputDiscontinuities)
+        let counters = Self.eventCounters(stats)
+        let eventOccurred = zip(counters, lastEventCounters).contains { $0 > $1 }
+        lastEventCounters = counters
         let now = clock.now
-        guard now.timeIntervalSince(due) >= -Self.dueTolerance || gapsGrew else { return }
+        guard now.timeIntervalSince(due) >= -Self.dueTolerance || eventOccurred else { return }
         try write(Self.line(stats, at: now))
         while now.timeIntervalSince(due) >= -Self.dueTolerance {
             due = due.addingTimeInterval(Self.interval)
         }
         nextDue = due
+    }
+
+    private static func eventCounters(_ s: RouteStats) -> [UInt64] {
+        [s.inputDiscontinuities, s.outputDiscontinuities, s.modeSwitches, s.inputSeamFades, s.inputSeamsSkipped, s.outputGapFades]
     }
 
     private func write(_ line: String) throws {
@@ -102,6 +106,12 @@ public final class CsvSoakLogger: SoakLogger {
             String(s.outputDiscontinuities),
             fixed(s.lastInputGapFrames, 2),
             fixed(s.lastOutputGapFrames, 2),
+            s.inputFormat.csvName,
+            s.activeMode.csvName,
+            String(s.modeSwitches),
+            String(s.inputSeamFades),
+            String(s.inputSeamsSkipped),
+            String(s.outputGapFades),
         ].joined(separator: ",")
     }
 

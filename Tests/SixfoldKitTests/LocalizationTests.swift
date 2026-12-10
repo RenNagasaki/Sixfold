@@ -17,8 +17,10 @@ import Testing
         try strings(at: L10n.resourceBundle.url(forResource: "Localizable", withExtension: "strings", subdirectory: nil, localization: language))
     }
 
-    static func placeholders(_ text: String) -> Int {
-        text.components(separatedBy: "%@").count - 1
+    /// Sorted list of placeholders; positional ones keep their index, so reordering in a language is allowed.
+    static func placeholders(_ text: String) -> [String] {
+        let regex = /%(\d+\$)?@/
+        return text.matches(of: regex).map { String($0.output.0) }.sorted()
     }
 
     @Test(arguments: ["en", "de"])

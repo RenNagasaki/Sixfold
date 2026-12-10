@@ -75,25 +75,128 @@ public struct SpeakerMask: OptionSet, Hashable, Sendable {
     public static let all: SpeakerMask = [.left, .right, .center, .lfe, .leftSurround, .rightSurround]
 }
 
-public struct ChannelPair: Hashable, Sendable {
-    public let left: UInt32
-    public let right: UInt32
+public enum InputRole: Int, CaseIterable, Sendable, Identifiable {
+    case left = 0, right, center, lfe, leftSurround, rightSurround, leftBack, rightBack
+
+    public var id: Int { rawValue }
+
+    public static let extras: [InputRole] = Array(allCases.dropFirst(2))
+
+    public var isRequired: Bool { self == .left || self == .right }
+}
+
+public enum InputMapProblem: Equatable, Sendable {
+    case outOfRange(InputRole, channel: UInt32, available: Int)
+    case duplicate(InputRole, InputRole, channel: UInt32)
+}
+
+/// 0-based device input channel per role L R C LFE Ls Rs Lb Rb; L and R always wired, extras optional.
+public struct InputChannelMap: Hashable, Sendable {
+    public private(set) var channels: [UInt32?]
+
+    public init?(channels: [UInt32?]) {
+        guard channels.count == InputRole.allCases.count, channels[0] != nil, channels[1] != nil else { return nil }
+        self.channels = channels
+    }
 
     public init(left: UInt32, right: UInt32) {
-        self.left = left
-        self.right = right
+        channels = [left, right] + Array(repeating: nil, count: InputRole.extras.count)
     }
 
-    public static let first = ChannelPair(left: 0, right: 1)
-
-    public var label: String {
-        left == right ? "\(left + 1)" : "\(left + 1)/\(right + 1)"
+    /// Wires each role while `first + role` exists; R falls back to L on a 1-channel device.
+    public static func contiguous(from first: UInt32, channelCount: Int) -> InputChannelMap {
+        let count = UInt64(max(channelCount, 0))
+        let right = UInt64(first) + 1 < count ? first + 1 : first
+        var map = InputChannelMap(left: first, right: right)
+        for role in InputRole.extras where UInt64(first) + UInt64(role.rawValue) < count {
+            map.channels[role.rawValue] = first + UInt32(role.rawValue)
+        }
+        return map
     }
 
-    public static func options(channelCount: Int) -> [ChannelPair] {
-        guard channelCount > 0 else { return [] }
-        return stride(from: 0, to: channelCount, by: 2).map { start in
-            ChannelPair(left: UInt32(start), right: UInt32(min(start + 1, channelCount - 1)))
+    /// L/R on the first channels; extras only on 6- or 8-channel devices, so open inputs elsewhere never look like 5.1.
+    public static func defaultMap(inputChannels: Int?) -> InputChannelMap {
+        switch inputChannels {
+        case 1: InputChannelMap(left: 0, right: 0)
+        case let count? where count == 6 || count == 8: contiguous(from: 0, channelCount: count)
+        default: InputChannelMap(left: 0, right: 1)
+        }
+    }
+
+    public static func firstChannelOptions(inputChannels: Int) -> [UInt32] {
+        guard inputChannels > 0 else { return [] }
+        return (0...UInt32(max(inputChannels - 2, 0))).map { $0 }
+    }
+
+    public subscript(role: InputRole) -> UInt32? {
+        get { channels[role.rawValue] }
+        set {
+            precondition(newValue != nil || !role.isRequired, "L and R must stay wired")
+            channels[role.rawValue] = newValue
+        }
+    }
+
+    public var left: UInt32 { channels[0]! }
+    public var right: UInt32 { channels[1]! }
+
+    public var wiredRoles: [InputRole] {
+        InputRole.allCases.filter { self[$0] != nil }
+    }
+
+    /// The first channel when the map equals the contiguous map for this device, otherwise nil.
+    public func contiguousStart(inputChannels: Int) -> UInt32? {
+        self == .contiguous(from: left, channelCount: inputChannels) ? left : nil
+    }
+
+    /// Checked in the order of the C API: channel range before duplicates; L == R is allowed.
+    public func problem(inputChannels: Int) -> InputMapProblem? {
+        for role in wiredRoles where Int(self[role]!) >= inputChannels {
+            return .outOfRange(role, channel: self[role]!, available: inputChannels)
+        }
+        for extra in InputRole.extras {
+            guard let channel = self[extra] else { continue }
+            if let other = InputRole.allCases.first(where: { $0.rawValue < extra.rawValue && self[$0] == channel }) {
+                return .duplicate(other, extra, channel: channel)
+            }
+        }
+        return nil
+    }
+}
+
+public enum RouteMode: Int32, CaseIterable, Sendable, Identifiable {
+    case auto = 0, upmix = 1, passthrough = 2
+
+    public var id: Int32 { rawValue }
+}
+
+public enum InputFormat: Int32, CaseIterable, Sendable {
+    case none = 0, stereo = 2, surround51 = 6, surround71 = 8
+
+    public init(raw: Int32) {
+        self = InputFormat(rawValue: raw) ?? .none
+    }
+
+    public var csvName: String {
+        switch self {
+        case .none: "none"
+        case .stereo: "stereo"
+        case .surround51: "5.1"
+        case .surround71: "7.1"
+        }
+    }
+}
+
+public enum ActiveMode: Int32, CaseIterable, Sendable {
+    case upmix = 0, passthrough = 1
+
+    public init(raw: Int32) {
+        self = ActiveMode(rawValue: raw) ?? .upmix
+    }
+
+    public var csvName: String {
+        switch self {
+        case .upmix: "upmix"
+        case .passthrough: "passthrough"
         }
     }
 }
@@ -101,34 +204,40 @@ public struct ChannelPair: Hashable, Sendable {
 public struct RouteConfig: Equatable, Sendable {
     public var inputDevice: AudioObjectID
     public var outputDevice: AudioObjectID
-    public var inputPair: ChannelPair
+    public var inputMap: InputChannelMap
     public var outputMap: [UInt32]
     public var intensity: Float
     public var smallSpeakers: SpeakerMask
     public var crossoverHz: Float
     public var lfeGainDb: Float
     public var safetyMs: Float
+    public var mode: RouteMode
+    public var detectHoldSec: Float
 
     public init(
         inputDevice: AudioObjectID,
         outputDevice: AudioObjectID,
-        inputPair: ChannelPair,
+        inputMap: InputChannelMap,
         outputMap: [UInt32],
         intensity: Float,
         smallSpeakers: SpeakerMask,
         crossoverHz: Float,
         lfeGainDb: Float,
-        safetyMs: Float
+        safetyMs: Float,
+        mode: RouteMode,
+        detectHoldSec: Float
     ) {
         self.inputDevice = inputDevice
         self.outputDevice = outputDevice
-        self.inputPair = inputPair
+        self.inputMap = inputMap
         self.outputMap = outputMap
         self.intensity = intensity
         self.smallSpeakers = smallSpeakers
         self.crossoverHz = crossoverHz
         self.lfeGainDb = lfeGainDb
         self.safetyMs = safetyMs
+        self.mode = mode
+        self.detectHoldSec = detectHoldSec
     }
 
     public static var defaults: RouteConfig {
@@ -137,34 +246,43 @@ public struct RouteConfig: Equatable, Sendable {
         return RouteConfig(config)
     }
 
+    /// Unknown mode values map to auto, as the engine would reject them anyway.
     public init(_ c: SfRouteConfig) {
         let map = c.output_map
+        let e = c.input_extra
+        let extras = [e.0, e.1, e.2, e.3, e.4, e.5].map { $0 == SF_CHANNEL_NONE ? nil : $0 }
         self.init(
             inputDevice: c.input_device,
             outputDevice: c.output_device,
-            inputPair: ChannelPair(left: c.input_left, right: c.input_right),
+            inputMap: InputChannelMap(channels: [c.input_left, c.input_right] + extras)!,
             outputMap: [map.0, map.1, map.2, map.3, map.4, map.5],
             intensity: c.intensity,
             smallSpeakers: SpeakerMask(rawValue: c.small_mask),
             crossoverHz: c.crossover_hz,
             lfeGainDb: c.lfe_gain_db,
-            safetyMs: c.safety_ms
+            safetyMs: c.safety_ms,
+            mode: RouteMode(rawValue: c.mode) ?? .auto,
+            detectHoldSec: c.detect_hold_sec
         )
     }
 
     public var cValue: SfRouteConfig {
         precondition(outputMap.count == Int(SF_OUTPUT_CHANNELS), "output map needs one entry per output channel")
+        let extras = InputRole.extras.map { inputMap[$0] ?? SF_CHANNEL_NONE }
         var c = SfRouteConfig()
         c.input_device = inputDevice
         c.output_device = outputDevice
-        c.input_left = inputPair.left
-        c.input_right = inputPair.right
+        c.input_left = inputMap.left
+        c.input_right = inputMap.right
         c.output_map = (outputMap[0], outputMap[1], outputMap[2], outputMap[3], outputMap[4], outputMap[5])
         c.intensity = intensity
         c.small_mask = smallSpeakers.rawValue
         c.crossover_hz = crossoverHz
         c.lfe_gain_db = lfeGainDb
         c.safety_ms = safetyMs
+        c.input_extra = (extras[0], extras[1], extras[2], extras[3], extras[4], extras[5])
+        c.mode = mode.rawValue
+        c.detect_hold_sec = detectHoldSec
         return c
     }
 }
@@ -227,6 +345,12 @@ public struct RouteStats: Equatable, Sendable {
     public var lastOutputGapFrames: Double = 0
     public var lastInputGapSec: Double = 0
     public var lastOutputGapSec: Double = 0
+    public var inputFormat: InputFormat = .none
+    public var activeMode: ActiveMode = .upmix
+    public var modeSwitches: UInt64 = 0
+    public var inputSeamFades: UInt64 = 0
+    public var outputGapFades: UInt64 = 0
+    public var inputSeamsSkipped: UInt64 = 0
 
     public init() {}
 
@@ -256,9 +380,16 @@ public struct RouteStats: Equatable, Sendable {
         lastOutputGapFrames = c.last_output_gap_frames
         lastInputGapSec = c.last_input_gap_sec
         lastOutputGapSec = c.last_output_gap_sec
+        inputFormat = InputFormat(raw: c.input_format)
+        activeMode = ActiveMode(raw: c.active_mode)
+        modeSwitches = c.mode_switches
+        inputSeamFades = c.input_seam_fades
+        outputGapFades = c.output_gap_fades
+        inputSeamsSkipped = c.input_seams_skipped
     }
 }
 
+/// Input arrays have one entry per `InputRole` (0 for unwired roles), output arrays one per `OutputChannel`.
 public struct RouteMeters: Equatable, Sendable {
     public var inputPeak: [Float]
     public var inputRms: [Float]
@@ -266,8 +397,8 @@ public struct RouteMeters: Equatable, Sendable {
     public var outputRms: [Float]
 
     public init(
-        inputPeak: [Float] = [0, 0],
-        inputRms: [Float] = [0, 0],
+        inputPeak: [Float] = Array(repeating: 0, count: InputRole.allCases.count),
+        inputRms: [Float] = Array(repeating: 0, count: InputRole.allCases.count),
         outputPeak: [Float] = Array(repeating: 0, count: OutputChannel.allCases.count),
         outputRms: [Float] = Array(repeating: 0, count: OutputChannel.allCases.count)
     ) {
@@ -280,9 +411,11 @@ public struct RouteMeters: Equatable, Sendable {
     public init(_ c: SfMeters) {
         let peak = c.output_peak
         let rms = c.output_rms
+        let ep = c.input_extra_peak
+        let er = c.input_extra_rms
         self.init(
-            inputPeak: [c.input_peak.0, c.input_peak.1],
-            inputRms: [c.input_rms.0, c.input_rms.1],
+            inputPeak: [c.input_peak.0, c.input_peak.1, ep.0, ep.1, ep.2, ep.3, ep.4, ep.5],
+            inputRms: [c.input_rms.0, c.input_rms.1, er.0, er.1, er.2, er.3, er.4, er.5],
             outputPeak: [peak.0, peak.1, peak.2, peak.3, peak.4, peak.5],
             outputRms: [rms.0, rms.1, rms.2, rms.3, rms.4, rms.5]
         )

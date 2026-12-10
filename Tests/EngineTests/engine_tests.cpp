@@ -20,6 +20,7 @@
 namespace {
 
 using sixfold::engine::BufferFrameSizeRange;
+using sixfold::engine::test::Call;
 using sixfold::engine::test::CallKind;
 using sixfold::engine::ChannelLocation;
 using sixfold::engine::DeviceBackend;
@@ -141,6 +142,15 @@ public:
             for (std::uint32_t i = 0; i < kFrames; ++i) {
                 outputList_.sample(outputLocations_[c], i) = value;
             }
+        }
+    }
+
+    // An extra input cycle without a buffer list, between two regular steps.
+    void runInputWithoutData() {
+        const double now = static_cast<double>(step_ * kFrames) / kRate;
+        const IOCycle cycle{nullptr, nullptr, kFrames, now, 0.0, 0.0, 1.0};
+        for (IOProcHandle handle : fake_.ioProcs(kInput)) {
+            fake_.runCycle(handle, cycle);
         }
     }
 
@@ -279,7 +289,9 @@ bool statsAreZero(const SfStats& s) {
            s.output_rate_scalar == 0.0 && s.internal_latency_ms == 0.0 && s.input_callbacks == 0 &&
            s.output_callbacks == 0 && s.input_discontinuities == 0 && s.output_discontinuities == 0 &&
            s.last_input_gap_frames == 0.0 && s.last_output_gap_frames == 0.0 && s.last_input_gap_sec == 0.0 &&
-           s.last_output_gap_sec == 0.0;
+           s.last_output_gap_sec == 0.0 && s.input_format == SF_FORMAT_NONE && s.active_mode == SF_ACTIVE_UPMIX &&
+           s.mode_switches == 0 && s.input_seam_fades == 0 && s.output_gap_fades == 0 &&
+           s.input_seams_skipped == 0;
 }
 
 Pump::SampleTime steadyClock(double offset = 0.0) {
@@ -960,4 +972,316 @@ TEST_CASE("engine never counts the first cycle and resets the gap counters on a 
     const SfStats s = rig.stats();
     CHECK(s.input_discontinuities == 0);
     CHECK(s.last_input_gap_frames == 0.0);
+}
+
+namespace {
+
+float channelLevel(std::uint32_t channel) {
+    return 0.1f * static_cast<float>(channel + 1);
+}
+
+// Every frame of the last output block equals expected[c] on device channel c (within 1e-4 relative).
+void checkLastBlock(Pump& pump, const std::vector<double>& expected) {
+    for (std::uint32_t c = 0; c < expected.size(); ++c) {
+        CAPTURE(c);
+        for (std::uint32_t i = 0; i < kFrames; ++i) {
+            if (expected[c] == 0.0) {
+                REQUIRE(pump.sample(c, i) == 0.0f);
+            } else {
+                REQUIRE(pump.sample(c, i) == doctest::Approx(expected[c]).epsilon(1e-4));
+            }
+        }
+    }
+}
+
+std::size_t startStopCalls(FakeBackend& fake) {
+    return fake.callCount(CallKind::Start) + fake.callCount(CallKind::Stop);
+}
+
+// Six-channel input: L/R carry a 1 kHz sine, C carries DC while centreOn is set.
+Pump::Signal surroundSignal(const bool& centreOn, float centre = 0.3f) {
+    return [&centreOn, centre](std::uint32_t channel, std::uint64_t frame) {
+        if (channel < 2) {
+            return sine(frame, 1000.0, 0.5);
+        }
+        return channel == 2 && centreOn ? centre : 0.0f;
+    };
+}
+
+SfRouteConfig sixRoleConfig(const Rig& rig) {
+    SfRouteConfig c = rig.config();
+    for (std::uint32_t i = 0; i < 4; ++i) {
+        c.input_extra[i] = i + 2;
+    }
+    c.intensity = 0.0f;
+    return c;
+}
+
+DeviceDescription sixChannelInput() {
+    return makeDevice(kInput, {float32Stream(6, true)}, {});
+}
+
+DeviceDescription eightChannelOutput() {
+    return makeDevice(kOutput, {}, {float32Stream(8, false)});
+}
+
+}
+
+TEST_CASE("engine passthrough reads an interleaved 8-channel input and writes each 5.1 role to its output") {
+    Rig rig(makeDevice(kInput, {float32Stream(8, true)}, {}), eightChannelOutput());
+    rig.pump->setSignal([](std::uint32_t channel, std::uint64_t) { return channelLevel(channel); });
+    SfRouteConfig config = rig.config();
+    for (std::uint32_t i = 0; i < 4; ++i) {
+        config.input_extra[i] = i + 2;
+    }
+    config.mode = SF_MODE_PASSTHROUGH;
+    rig.startRunning(config);
+    rig.pump->run(5);
+
+    // Lb/Rb are unwired: device channels 6 and 7 carry 0.7/0.8 but must not reach Ls/Rs.
+    checkLastBlock(*rig.pump, {0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.0, 0.0});
+    const SfStats s = rig.stats();
+    CHECK(s.input_format == SF_FORMAT_5_1);
+    CHECK(s.active_mode == SF_ACTIVE_PASSTHROUGH);
+    CHECK(s.mode_switches == 0);
+}
+
+TEST_CASE("engine passthrough reads 8 mono non-interleaved buffers through a permuted input map and folds 7.1") {
+    Rig rig(makeDevice(kInput, {float32Stream(8, false)}, {}), eightChannelOutput());
+    bool backs = false;
+    rig.pump->setSignal([&backs](std::uint32_t channel, std::uint64_t) {
+        return channel < 2 && !backs ? 0.0f : channelLevel(channel);
+    });
+    SfRouteConfig config = rig.config();
+    config.input_left = 7;
+    config.input_right = 6;
+    for (std::uint32_t i = 0; i < SF_INPUT_EXTRA_ROLES; ++i) {
+        config.input_extra[i] = 5 - i;
+    }
+    rig.startRunning(config);
+    rig.pump->run(10);
+
+    checkLastBlock(*rig.pump, {0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.0, 0.0});
+    SfStats s = rig.stats();
+    CHECK(s.input_format == SF_FORMAT_5_1);
+    CHECK(s.active_mode == SF_ACTIVE_PASSTHROUGH);
+    CHECK(s.mode_switches == 0);
+
+    const std::size_t calls = startStopCalls(rig.fake);
+    backs = true;
+    rig.pump->run(10);
+    s = rig.stats();
+    CHECK(s.input_format == SF_FORMAT_7_1);
+    CHECK(s.active_mode == SF_ACTIVE_PASSTHROUGH);
+    CHECK(s.mode_switches == 0);
+    const double fold = 0.70710678;
+    checkLastBlock(*rig.pump, {0.8, 0.7, 0.6, 0.5, fold * (0.4 + 0.2), fold * (0.3 + 0.1), 0.0, 0.0});
+    CHECK(startStopCalls(rig.fake) == calls);
+    CHECK(rig.allProcsRunning());
+}
+
+TEST_CASE("engine auto mode switches to passthrough when C content arrives, without a device stop or start") {
+    Rig rig(sixChannelInput(), eightChannelOutput());
+    bool centre = false;
+    rig.pump->setSignal(surroundSignal(centre));
+    SfStats s = rig.stats();
+    CHECK(s.input_format == SF_FORMAT_NONE);
+
+    const SfRouteConfig config = sixRoleConfig(rig);
+    rig.startRunning(config);
+    s = rig.stats();
+    CHECK(s.input_format == SF_FORMAT_STEREO);
+    CHECK(s.active_mode == SF_ACTIVE_UPMIX);
+    CHECK(rig.pump->peak(2) == 0.0);
+
+    const std::vector<Call> before = rig.fake.calls();
+    centre = true;
+    rig.pump->run(20);
+    s = rig.stats();
+    CHECK(s.input_format == SF_FORMAT_5_1);
+    CHECK(s.active_mode == SF_ACTIVE_PASSTHROUGH);
+    CHECK(s.mode_switches == 1);
+    CHECK(s.underruns == 0);
+    for (std::uint32_t i = 0; i < kFrames; ++i) {
+        REQUIRE(rig.pump->sample(2, i) == doctest::Approx(0.3).epsilon(1e-4));
+        REQUIRE(rig.pump->sample(3, i) == 0.0f);
+    }
+    CHECK(rig.fake.calls() == before);
+}
+
+TEST_CASE("engine set_mode and set_detect_hold validate and apply live without a device stop or start") {
+    Rig rig(sixChannelInput(), eightChannelOutput());
+    bool centre = true;
+    rig.pump->setSignal(surroundSignal(centre));
+    SfRouteConfig config = sixRoleConfig(rig);
+    config.mode = SF_MODE_UPMIX;
+    config.detect_hold_sec = 60.0f;
+    rig.startRunning(config);
+    rig.pump->run(5);
+    SfStats s = rig.stats();
+    CHECK(s.input_format == SF_FORMAT_5_1);
+    CHECK(s.active_mode == SF_ACTIVE_UPMIX);
+    CHECK(rig.pump->peak(2) == 0.0);
+
+    const std::vector<Call> before = rig.fake.calls();
+    CHECK(sf_engine_set_mode(rig.engine, 3) == SF_ERR_INVALID_ARGUMENT);
+    CHECK(sf_engine_set_mode(rig.engine, -1) == SF_ERR_INVALID_ARGUMENT);
+    rig.pump->run(15);
+    CHECK(rig.stats().active_mode == SF_ACTIVE_UPMIX);
+    CHECK(rig.pump->peak(2) == 0.0);
+
+    CHECK(sf_engine_set_mode(rig.engine, SF_MODE_PASSTHROUGH) == SF_OK);
+    rig.pump->run(15);
+    s = rig.stats();
+    CHECK(s.active_mode == SF_ACTIVE_PASSTHROUGH);
+    CHECK(s.mode_switches == 1);
+    for (std::uint32_t i = 0; i < kFrames; ++i) {
+        REQUIRE(rig.pump->sample(2, i) == doctest::Approx(0.3).epsilon(1e-4));
+    }
+
+    CHECK(sf_engine_set_mode(rig.engine, SF_MODE_AUTO) == SF_OK);
+    CHECK(sf_engine_set_detect_hold(rig.engine, 4.9f) == SF_ERR_INVALID_ARGUMENT);
+    CHECK(sf_engine_set_detect_hold(rig.engine, std::numeric_limits<float>::quiet_NaN()) == SF_ERR_INVALID_ARGUMENT);
+    CHECK(sf_engine_set_detect_hold(rig.engine, std::numeric_limits<float>::infinity()) == SF_ERR_INVALID_ARGUMENT);
+    CHECK(sf_engine_set_detect_hold(rig.engine, 60.1f) == SF_ERR_INVALID_ARGUMENT);
+    CHECK(sf_engine_set_detect_hold(rig.engine, 5.0f) == SF_OK);
+
+    // 5 s = 468.75 blocks of 512 frames: 450 blocks of release keep 5.1, 470 drop it.
+    centre = false;
+    rig.pump->run(450);
+    s = rig.stats();
+    CHECK(s.input_format == SF_FORMAT_5_1);
+    CHECK(s.active_mode == SF_ACTIVE_PASSTHROUGH);
+    rig.pump->run(20);
+    s = rig.stats();
+    CHECK(s.input_format == SF_FORMAT_STEREO);
+    CHECK(s.active_mode == SF_ACTIVE_UPMIX);
+    CHECK(s.mode_switches == 2);
+    CHECK(s.underruns == 0);
+    CHECK(rig.fake.calls() == before);
+    CHECK(rig.allProcsRunning());
+}
+
+TEST_CASE("engine start config overrides mode and hold set in IDLE") {
+    Rig rig(sixChannelInput(), eightChannelOutput());
+    bool centre = true;
+    rig.pump->setSignal(surroundSignal(centre));
+    CHECK(sf_engine_set_mode(rig.engine, SF_MODE_PASSTHROUGH) == SF_OK);
+    CHECK(sf_engine_set_detect_hold(rig.engine, 60.0f) == SF_OK);
+    CHECK(statsAreZero(rig.stats()));
+
+    // Hold 5 s in the config differs from both the IDLE value and the route's 10 s default.
+    SfRouteConfig config = sixRoleConfig(rig);
+    config.mode = SF_MODE_UPMIX;
+    config.detect_hold_sec = 5.0f;
+    rig.startRunning(config);
+    rig.pump->run(5);
+    SfStats s = rig.stats();
+    CHECK(s.input_format == SF_FORMAT_5_1);
+    CHECK(s.active_mode == SF_ACTIVE_UPMIX);
+    CHECK(rig.pump->peak(2) == 0.0);
+
+    centre = false;
+    rig.pump->run(450);
+    CHECK(rig.stats().input_format == SF_FORMAT_5_1);
+    rig.pump->run(20);
+    s = rig.stats();
+    CHECK(s.input_format == SF_FORMAT_STEREO);
+    CHECK(s.active_mode == SF_ACTIVE_UPMIX);
+    CHECK(s.mode_switches == 0);
+}
+
+TEST_CASE("engine stats: SF_FORMAT_NONE in IDLE and before any signal, STOPPED_* keeps the last format") {
+    Rig rig(sixChannelInput(), eightChannelOutput());
+    bool centre = true;
+    rig.pump->setSignal(nullptr);
+    rig.startRunning(sixRoleConfig(rig));
+    CHECK(rig.stats().input_format == SF_FORMAT_NONE);
+
+    rig.pump->setSignal(surroundSignal(centre));
+    rig.pump->run(20);
+    REQUIRE(rig.stats().input_format == SF_FORMAT_5_1);
+    rig.fake.fire(kOutput, PropertyKind::Alive);
+    rig.drain();
+    const SfStats stopped = rig.stats();
+    CHECK(stopped.state == SF_ROUTE_STOPPED_DEVICE_LOST);
+    CHECK(stopped.input_format == SF_FORMAT_5_1);
+    CHECK(stopped.active_mode == SF_ACTIVE_PASSTHROUGH);
+    CHECK(stopped.mode_switches == 1);
+
+    CHECK(sf_engine_stop(rig.engine) == SF_OK);
+    CHECK(statsAreZero(rig.stats()));
+}
+
+TEST_CASE("engine meters report the wired extra roles and 0 for unwired ones") {
+    Rig rig(makeDevice(kInput, {float32Stream(8, true)}, {}), eightChannelOutput());
+    rig.pump->setSignal([](std::uint32_t channel, std::uint64_t) { return channelLevel(channel); });
+    SfRouteConfig config = rig.config();
+    config.input_extra[0] = 6;
+    config.input_extra[1] = 2;
+    config.input_extra[3] = 7;
+    rig.startRunning(config);
+    SfMeters meters;
+    CHECK(sf_engine_get_meters(rig.engine, &meters) == SF_OK);
+    rig.pump->run(5);
+    CHECK(sf_engine_get_meters(rig.engine, &meters) == SF_OK);
+    rig.pump->run(1);
+    CHECK(sf_engine_get_meters(rig.engine, &meters) == SF_OK);
+
+    CHECK(meters.input_peak[0] == doctest::Approx(0.1).epsilon(1e-6));
+    CHECK(meters.input_peak[1] == doctest::Approx(0.2).epsilon(1e-6));
+    const float expected[SF_INPUT_EXTRA_ROLES] = {0.7f, 0.3f, 0.0f, 0.8f, 0.0f, 0.0f};
+    for (std::size_t i = 0; i < SF_INPUT_EXTRA_ROLES; ++i) {
+        CAPTURE(i);
+        CHECK(meters.input_extra_peak[i] == doctest::Approx(expected[i]).epsilon(1e-6));
+        CHECK(meters.input_extra_rms[i] == doctest::Approx(expected[i]).epsilon(1e-6));
+    }
+
+    CHECK(sf_engine_stop(rig.engine) == SF_OK);
+    CHECK(sf_engine_get_meters(rig.engine, &meters) == SF_OK);
+    CHECK(meters.input_extra_peak[0] == 0.0f);
+    CHECK(meters.input_extra_rms[3] == 0.0f);
+}
+
+TEST_CASE("engine smooths an input sample time gap as a seam and fades in after an output gap") {
+    Rig rig;
+    rig.pump->setSignal(correlatedSine());
+    rig.pump->setSampleTimes(
+        [](std::uint64_t step) -> std::optional<double> {
+            return static_cast<double>(step * kFrames) + (step >= 25 ? 512.0 : 0.0);
+        },
+        [](std::uint64_t step) -> std::optional<double> {
+            return static_cast<double>(step * kFrames) + (step >= 35 ? 256.0 : 0.0);
+        });
+    rig.startRunning(rig.config());
+    REQUIRE(rig.stats().input_seam_fades == 0);
+    REQUIRE(rig.stats().output_gap_fades == 0);
+
+    rig.pump->run(10);
+    SfStats s = rig.stats();
+    CHECK(s.input_discontinuities == 1);
+    CHECK(s.input_seam_fades == 1);
+    CHECK(s.input_seams_skipped == 0);
+    CHECK(s.output_gap_fades == 0);
+
+    rig.pump->run(10);
+    s = rig.stats();
+    CHECK(s.output_discontinuities == 1);
+    CHECK(s.output_gap_fades == 1);
+    CHECK(s.input_seam_fades == 1);
+    CHECK(s.underruns == 0);
+}
+
+TEST_CASE("engine smooths an input cycle without data followed by data as a seam") {
+    Rig rig;
+    rig.pump->setSignal(correlatedSine());
+    rig.startRunning(rig.config());
+    rig.pump->runInputWithoutData();
+    rig.pump->run(10);
+    const SfStats s = rig.stats();
+    CHECK(s.input_seam_fades == 1);
+    CHECK(s.input_seams_skipped == 0);
+    CHECK(s.input_discontinuities == 0);
+    CHECK(s.underruns == 0);
+    CHECK(rig.pump->peak(0) > 0.1);
 }

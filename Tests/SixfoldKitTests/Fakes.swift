@@ -8,6 +8,10 @@ enum Fixtures {
     static let hdmi = AudioDevice(id: 40, uid: "hdmi", name: "HDMI", inputChannels: 0, outputChannels: 8, nominalRate: 48000)
     static let all = [builtin, hdmi, loopback, usb]
 
+    static func inputDevice(uid: String, channels: Int, id: UInt32 = 50) -> AudioDevice {
+        AudioDevice(id: id, uid: uid, name: uid, inputChannels: channels, outputChannels: 0, nominalRate: 48000)
+    }
+
     static let english = L10n(language: "en", locale: Locale(identifier: "en_US_POSIX"))
     static let german = L10n(language: "de", locale: Locale(identifier: "de_DE"))
 
@@ -55,6 +59,10 @@ final class FakeEngine: RouteEngine {
     private(set) var crossoverHz: Float = 80
     private(set) var lfeGainDb: Float = 0
     private(set) var testTone: OutputChannel?
+    private(set) var mode: RouteMode = .auto
+    private(set) var detectHold: Float = 10
+    private(set) var modeCalls: [RouteMode] = []
+    private(set) var detectHoldCalls: [Float] = []
     var startError: EngineError?
     var routeStats = RouteStats()
     var routeMeters = RouteMeters()
@@ -67,7 +75,7 @@ final class FakeEngine: RouteEngine {
         state = .idle
         guard (0...1).contains(config.intensity), (40...200).contains(config.crossoverHz),
               (-20...10).contains(config.lfeGainDb), (0...20).contains(config.safetyMs),
-              config.inputDevice != config.outputDevice
+              (5...60).contains(config.detectHoldSec), config.inputDevice != config.outputDevice
         else {
             throw .invalidArgument
         }
@@ -79,6 +87,8 @@ final class FakeEngine: RouteEngine {
         smallSpeakers = config.smallSpeakers
         crossoverHz = config.crossoverHz
         lfeGainDb = config.lfeGainDb
+        mode = config.mode
+        detectHold = config.detectHoldSec
         testTone = nil
     }
 
@@ -103,6 +113,17 @@ final class FakeEngine: RouteEngine {
 
     func setTestTone(_ channel: OutputChannel?) throws(EngineError) {
         testTone = channel
+    }
+
+    func setMode(_ mode: RouteMode) throws(EngineError) {
+        modeCalls.append(mode)
+        self.mode = mode
+    }
+
+    func setDetectHold(_ seconds: Float) throws(EngineError) {
+        detectHoldCalls.append(seconds)
+        guard (5...60).contains(seconds) else { throw .invalidArgument }
+        detectHold = seconds
     }
 
     func stats() throws(EngineError) -> RouteStats {

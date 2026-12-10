@@ -1,244 +1,47 @@
 #include "doctest/doctest.h"
 
 #include "alloc_counter.hpp"
-#include "clock_sim.hpp"
-#include "sixfold/route.hpp"
+#include "route_harness.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <random>
 #include <vector>
 
-namespace {
-
+using namespace sixfold::test;
 using sixfold::MeterSnapshot;
 using sixfold::Route;
 using sixfold::RouteFormat;
 using sixfold::RouteStats;
 using sixfold::UpmixParams;
-using sixfold::test::ClockSim;
-using sixfold::test::DeviceClock;
 
-constexpr double kRate = 48000.0;
-constexpr double kPi = 3.14159265358979323846;
-constexpr double kClickLimit = 0.001;
-constexpr double kAmplitude = 0.5;
-constexpr double kToneHz = 1000.0;
-constexpr std::size_t kStartFade = 480;
-constexpr std::size_t kStopFade = 960;
+namespace {
 
-UpmixParams passThrough() {
-    UpmixParams params;
-    params.intensity = 0.0f;
-    return params;
-}
-
-double sineAt(std::uint64_t frame, double hz) {
-    return kAmplitude * std::sin(2.0 * kPi * hz * static_cast<double>(frame) / kRate);
-}
-
-// Drives one Route from a ClockSim: the input signal is a function of the delivered input frame
-// index, the output keeps L' (and optionally all channels) indexed by output frame.
-class Harness {
-public:
-    using Signal = std::function<void(std::uint64_t frame, float& left, float& right)>;
-
-    Harness(const RouteFormat& format, const UpmixParams& params, Signal signal, bool captureAll = false)
-        : format_(format), signal_(std::move(signal)), captureAll_(captureAll) {
-        route.prepare(format, params);
-        left_.assign(Route::kMaxBlockFrames, 0.0f);
-        right_.assign(Route::kMaxBlockFrames, 0.0f);
-        for (std::size_t c = 0; c < Route::kChannelsOut; ++c) {
-            block_[c].assign(Route::kMaxBlockFrames, 0.0f);
-            pointers_[c] = block_[c].data();
-        }
-    }
-
-    void push(std::size_t frames, double timeSec) {
-        for (std::size_t i = 0; i < frames; ++i) {
-            signal_(inputFrames + i, left_[i], right_[i]);
-        }
-        route.push(left_.data(), right_.data(), frames, timeSec);
-        inputFrames += frames;
-    }
-
-    void pull(std::size_t frames, double timeSec) {
-        route.pull(pointers_.data(), frames, timeSec);
-        if (capture) {
-            for (std::size_t c = 0; c < Route::kChannelsOut; ++c) {
-                if (c == 0 || captureAll_) {
-                    output[c].insert(output[c].end(), block_[c].begin(), block_[c].begin() + frames);
-                }
-            }
-        }
-        outputFrames += frames;
-    }
-
-    const std::vector<float>& lastBlock(std::size_t channel) const { return block_[channel]; }
-
-    Route route;
-    bool capture = true;
-    std::uint64_t inputFrames = 0;
-    std::uint64_t outputFrames = 0;
-    std::array<std::vector<float>, Route::kChannelsOut> output;
-
-private:
-    RouteFormat format_;
-    Signal signal_;
-    bool captureAll_;
-    std::vector<float> left_;
-    std::vector<float> right_;
-    std::array<std::vector<float>, Route::kChannelsOut> block_;
-    std::array<float*, Route::kChannelsOut> pointers_{};
-};
-
-Harness::Signal sineOnLeft() {
-    return [](std::uint64_t frame, float& left, float& right) {
-        left = static_cast<float>(sineAt(frame, kToneHz));
-        right = static_cast<float>(sineAt(frame, 1500.0));
-    };
-}
-
-struct SineFit {
-    double a = 0.0;
-    double b = 0.0;
-    double omega = 0.0;
-
-    double at(std::size_t n) const {
-        const double x = omega * static_cast<double>(n);
-        return a * std::sin(x) + b * std::cos(x);
-    }
-};
-
-// Least squares a*sin(wn) + b*cos(wn) over [from, to).
-SineFit fitSine(const std::vector<float>& y, std::size_t from, std::size_t to, double omega) {
-    double ss = 0.0;
-    double sc = 0.0;
-    double cc = 0.0;
-    double ys = 0.0;
-    double yc = 0.0;
-    for (std::size_t n = from; n < to; ++n) {
-        const double s = std::sin(omega * static_cast<double>(n));
-        const double c = std::cos(omega * static_cast<double>(n));
-        ss += s * s;
-        sc += s * c;
-        cc += c * c;
-        ys += y[n] * s;
-        yc += y[n] * c;
-    }
-    const double det = ss * cc - sc * sc;
-    return SineFit{(ys * cc - yc * sc) / det, (yc * ss - ys * sc) / det, omega};
-}
-
-double fadeInGain(long k, std::size_t length) {
-    if (k < 0) {
-        return 0.0;
-    }
-    if (k >= static_cast<long>(length) - 1) {
-        return 1.0;
-    }
-    return static_cast<float>(0.5 - 0.5 * std::cos(kPi * static_cast<double>(k + 1) / static_cast<double>(length)));
-}
-
-double fadeOutGain(long k, std::size_t length) {
-    if (k < 0) {
-        return 1.0;
-    }
-    if (k >= static_cast<long>(length) - 1) {
-        return 0.0;
-    }
-    return static_cast<float>(
-        0.5 - 0.5 * std::cos(kPi * (1.0 - static_cast<double>(k + 1) / static_cast<double>(length))));
-}
-
-// max |y - s * g| over [from, to): the click metric against the ideal curve g.
-double clickMetric(const std::vector<float>& y, const SineFit& s, std::size_t from, std::size_t to,
-                   const std::function<double(long)>& gain, std::size_t origin) {
-    double worst = 0.0;
-    for (std::size_t n = from; n < to; ++n) {
-        const double ideal = s.at(n) * gain(static_cast<long>(n) - static_cast<long>(origin));
-        worst = std::max(worst, std::fabs(static_cast<double>(y[n]) - ideal));
-    }
-    return worst;
-}
-
-double outputOmega(double ratio) {
-    return 2.0 * kPi * kToneHz / kRate * ratio;
-}
-
-// Peak position of an impulse response with parabolic refinement.
-double peakPosition(const std::vector<float>& y, std::size_t from, std::size_t to) {
-    std::size_t best = from;
-    for (std::size_t n = from; n < to; ++n) {
-        if (std::fabs(y[n]) > std::fabs(y[best])) {
-            best = n;
-        }
-    }
-    const double l = y[best - 1];
-    const double c = y[best];
-    const double r = y[best + 1];
-    const double denominator = l - 2.0 * c + r;
-    const double offset = denominator == 0.0 ? 0.0 : 0.5 * (l - r) / denominator;
-    return static_cast<double>(best) + offset;
-}
-
-struct ImpulseResult {
-    std::size_t impulses = 0;
-    double maxErrorFrames = 0.0;
-};
-
-// Impulses on L every spacing frames from firstFrame; delay = output play time - input capture time.
 ImpulseResult measureImpulses(double driftPpm, std::size_t inBlock, std::size_t outBlock, double endSec,
                               std::uint64_t firstFrame, std::uint64_t spacing) {
-    const RouteFormat format{kRate, kRate, std::max(inBlock, outBlock), 2.0};
-    Harness h(format, passThrough(), [firstFrame, spacing](std::uint64_t frame, float& left, float& right) {
-        left = frame >= firstFrame && (frame - firstFrame) % spacing == 0 ? 0.5f : 0.0f;
-        right = 0.0f;
-    });
-    const DeviceClock input{kRate, driftPpm, inBlock, inBlock, 0.0, 0.0};
-    const DeviceClock output{kRate, 0.0, outBlock, outBlock, 0.0, 0.0};
-    ClockSim sim(input, output, 11);
-    std::vector<double> latencyAtFrame;
-    sim.runUntil(
-        endSec, [&](std::size_t frames, double t) { h.push(frames, t); },
-        [&](std::size_t frames, double t) {
-            h.pull(frames, t);
-            latencyAtFrame.insert(latencyAtFrame.end(), frames, h.route.internalLatencyMs());
-        });
-    const double inputRate = sim.trueRate(input);
-    const double outputRate = sim.trueRate(output);
-    ImpulseResult result;
-    const std::vector<float>& y = h.output[0];
-    for (std::uint64_t j = firstFrame; j + spacing < h.inputFrames; j += spacing) {
-        const double expectedOut = static_cast<double>(j) / inputRate * outputRate;
-        const auto from = static_cast<std::size_t>(expectedOut);
-        const std::size_t to = from + 4000;
-        if (to + 1 >= y.size()) {
-            break;
-        }
-        const double peak = peakPosition(y, from, to);
-        const double delaySec = peak / outputRate - static_cast<double>(j) / inputRate;
-        const double reportedSec = latencyAtFrame[static_cast<std::size_t>(peak)] * 1e-3;
-        result.maxErrorFrames = std::max(result.maxErrorFrames, std::fabs(delaySec - reportedSec) * kRate);
-        ++result.impulses;
-    }
-    return result;
+    ImpulseSetup setup;
+    setup.driftPpm = driftPpm;
+    setup.inBlock = inBlock;
+    setup.outBlock = outBlock;
+    setup.endSec = endSec;
+    setup.firstFrame = firstFrame;
+    setup.spacing = spacing;
+    return measureImpulses(setup);
 }
 
 }
 
 TEST_CASE("route sizes the ring from the largest target it can reach") {
     Route route;
-    route.prepare(RouteFormat{48000.0, 48000.0, 512, 2.0}, passThrough());
+    route.prepare(RouteFormat{48000.0, 48000.0, 512, 2.0}, plainUpmix(), Route::kStereoMask);
     // maxTarget = 512 * 1.002 + 512 + 960 = 1985.024 -> 4 * maxTarget + 2 * 512 = 8964.1 -> 8965
     CHECK(route.ringCapacityFrames() == 8965);
 
     Route small;
-    small.prepare(RouteFormat{44100.0, 48000.0, 64, 0.0}, passThrough());
+    small.prepare(RouteFormat{44100.0, 48000.0, 64, 0.0}, plainUpmix(), Route::kStereoMask);
     CHECK(small.ringCapacityFrames() == 8192);
 
     const RouteStats stats = small.stats();
@@ -248,7 +51,7 @@ TEST_CASE("route sizes the ring from the largest target it can reach") {
 }
 
 TEST_CASE("route stays silent and priming until the fill reaches the target") {
-    Harness h(RouteFormat{kRate, kRate, 512, 2.0}, passThrough(), sineOnLeft());
+    Harness h(RouteFormat{kRate, kRate, 512, 2.0}, plainUpmix(), sineOnLeft());
     h.pull(512, 0.0);
     CHECK(h.route.priming());
     h.push(512, 512.0 / kRate);
@@ -272,7 +75,7 @@ TEST_CASE("route stays silent and priming until the fill reaches the target") {
 }
 
 TEST_CASE("route raises the target when a larger block is seen, capped at maxBlockFrames") {
-    Harness h(RouteFormat{kRate, kRate, 1024, 2.0}, passThrough(), sineOnLeft());
+    Harness h(RouteFormat{kRate, kRate, 1024, 2.0}, plainUpmix(), sineOnLeft());
     h.push(256, 256.0 / kRate);
     h.pull(128, 0.0);
     CHECK(h.route.stats().targetFillFrames == 128.0 + 256.0 + 96.0);
@@ -313,7 +116,7 @@ TEST_CASE("route at +-300 ppm keeps the impulse delay within a quarter output bl
 }
 
 TEST_CASE("route start fade-in and requestStop fade-out are click-free") {
-    Harness h(RouteFormat{kRate, kRate, 512, 2.0}, passThrough(), sineOnLeft());
+    Harness h(RouteFormat{kRate, kRate, 512, 2.0}, plainUpmix(), sineOnLeft());
     const DeviceClock clock{kRate, 0.0, 512, 512, 0.0, 0.0};
     ClockSim sim(clock, clock, 3);
     std::size_t fadeInStart = 0;
@@ -361,7 +164,7 @@ TEST_CASE("route survives a 50 ms input stall click-free with one underrun and k
     const double drift = 300.0;
     const double stallStart = 30.0;
     const double stallEnd = 30.05;
-    Harness h(RouteFormat{kRate, kRate, 512, 2.0}, passThrough(), sineOnLeft());
+    Harness h(RouteFormat{kRate, kRate, 512, 2.0}, plainUpmix(), sineOnLeft());
     const DeviceClock input{kRate, drift, 512, 512, 0.0, 0.0};
     const DeviceClock output{kRate, 0.0, 512, 512, 0.0, 0.0};
     ClockSim sim(input, output, 5);
@@ -438,7 +241,7 @@ TEST_CASE("route survives a 50 ms input stall click-free with one underrun and k
 TEST_CASE("route discards a surplus above target + 4 output blocks exactly once") {
     for (const int extra : {-64, 64}) {
         CAPTURE(extra);
-        Harness h(RouteFormat{kRate, kRate, 512, 2.0}, passThrough(), sineOnLeft());
+        Harness h(RouteFormat{kRate, kRate, 512, 2.0}, plainUpmix(), sineOnLeft());
         h.capture = false;
         const DeviceClock clock{kRate, 0.0, 512, 512, 0.0, 0.0};
         ClockSim sim(clock, clock, 9);
@@ -461,7 +264,7 @@ TEST_CASE("route discards a surplus above target + 4 output blocks exactly once"
 }
 
 TEST_CASE("route counts an overrun when the output stops pulling") {
-    Harness h(RouteFormat{kRate, kRate, 512, 2.0}, passThrough(), sineOnLeft());
+    Harness h(RouteFormat{kRate, kRate, 512, 2.0}, plainUpmix(), sineOnLeft());
     const std::size_t capacity = h.route.ringCapacityFrames();
     std::size_t pushes = 0;
     while (h.inputFrames + 512 <= capacity) {
@@ -588,7 +391,7 @@ TEST_CASE("route pull of 3 * maxBlockFrames + 7 equals the chunked calls") {
 }
 
 TEST_CASE("route meters return the window that ended at the previous read") {
-    Harness h(RouteFormat{kRate, kRate, 512, 2.0}, passThrough(), sineOnLeft());
+    Harness h(RouteFormat{kRate, kRate, 512, 2.0}, plainUpmix(), sineOnLeft());
     MeterSnapshot input;
     MeterSnapshot output;
     const DeviceClock clock{kRate, 0.0, 512, 512, 0.0, 0.0};

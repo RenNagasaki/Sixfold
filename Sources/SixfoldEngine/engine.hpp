@@ -34,6 +34,8 @@ public:
     int32_t setIntensity(float intensity);
     int32_t setBassManagement(std::uint32_t smallMask, float crossoverHz, float lfeGainDb);
     int32_t setTestTone(int32_t channel);
+    int32_t setMode(int32_t mode);
+    int32_t setDetectHold(float seconds);
     void getStats(SfStats& stats);
     void getMeters(SfMeters& meters);
 
@@ -84,6 +86,8 @@ private:
     float crossoverHz_ = 80.0f;
     float lfeGainDb_ = 0.0f;
     int32_t testTone_ = -1;
+    int32_t mode_ = SF_MODE_AUTO;
+    float detectHoldSec_ = 10.0f;
 
     std::atomic<std::uint64_t> inputOverloads_{0};
     std::atomic<std::uint64_t> outputOverloads_{0};

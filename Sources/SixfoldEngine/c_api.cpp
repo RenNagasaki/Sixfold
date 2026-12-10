@@ -39,6 +39,11 @@ void sf_route_config_default(SfRouteConfig* config) {
     config->crossover_hz = 80.0f;
     config->lfe_gain_db = 0.0f;
     config->safety_ms = 2.0f;
+    for (uint32_t i = 0; i < SF_INPUT_EXTRA_ROLES; ++i) {
+        config->input_extra[i] = SF_CHANNEL_NONE;
+    }
+    config->mode = SF_MODE_AUTO;
+    config->detect_hold_sec = 10.0f;
 }
 
 SixfoldEngine* sf_engine_create(void) {
@@ -77,6 +82,14 @@ int32_t sf_engine_set_bass_management(SixfoldEngine* engine, uint32_t small_mask
 
 int32_t sf_engine_set_test_tone(SixfoldEngine* engine, int32_t channel) {
     return engine == nullptr ? SF_ERR_INVALID_ARGUMENT : engine->engine.setTestTone(channel);
+}
+
+int32_t sf_engine_set_mode(SixfoldEngine* engine, int32_t mode) {
+    return engine == nullptr ? SF_ERR_INVALID_ARGUMENT : engine->engine.setMode(mode);
+}
+
+int32_t sf_engine_set_detect_hold(SixfoldEngine* engine, float seconds) {
+    return engine == nullptr ? SF_ERR_INVALID_ARGUMENT : engine->engine.setDetectHold(seconds);
 }
 
 int32_t sf_engine_get_stats(SixfoldEngine* engine, SfStats* stats) {

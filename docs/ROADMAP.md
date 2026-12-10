@@ -19,11 +19,11 @@ portal derives progress and status from the checkboxes.
 
 ## M2: Multichannel passthrough and click-free transitions
 
-- [ ] Detect real multichannel input (signal on C/LFE/rears) and pass it through bit-exact
-- [ ] Manual override per route (auto / upmix / passthrough)
-- [ ] Menu shows the detected input format at all times (stereo, 5.1, 7.1, ...) and the active mode
-- [ ] Keep devices running continuously, fade on every transition
-- [ ] Crossfade over device sample-time discontinuities (counted since M1)
+- [x] Detect real multichannel input (signal on C/LFE/rears) and pass it through bit-exact
+- [x] Manual override per route (auto / upmix / passthrough)
+- [x] Menu shows the detected input format at all times (stereo, 5.1, 7.1, ...) and the active mode
+- [x] Keep devices running continuously, fade on every transition
+- [x] Crossfade over device sample-time discontinuities (counted since M1)
 
 ## M3: Multiple routes
 

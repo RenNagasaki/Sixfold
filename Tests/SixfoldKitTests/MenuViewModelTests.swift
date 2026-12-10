@@ -8,7 +8,9 @@ import Testing
 
     @Test func startCallsEngineWithConfigBuiltFromSelection() async {
         let model = harness.makeSelectedModel()
-        model.selectPair(ChannelPair(left: 2, right: 3))
+        model.setFirstInputChannel(2)
+        model.setMode(.upmix)
+        model.setDetectHold(30)
         model.setIntensity(0.8)
         model.setSmall(.mains, isSmall: true)
         model.setCrossover(100)
@@ -19,13 +21,15 @@ import Testing
             RouteConfig(
                 inputDevice: 10,
                 outputDevice: 20,
-                inputPair: ChannelPair(left: 2, right: 3),
+                inputMap: InputChannelMap(channels: [2, 3, 4, 5, nil, nil, nil, nil])!,
                 outputMap: [0, 1, 2, 3, 4, 5],
                 intensity: 0.8,
                 smallSpeakers: .mains,
                 crossoverHz: 100,
                 lfeGainDb: 0,
-                safetyMs: 2
+                safetyMs: 2,
+                mode: .upmix,
+                detectHoldSec: 30
             ),
         ])
         #expect(model.routeState == .priming)
@@ -216,7 +220,7 @@ import Testing
 
         #expect(model.inputOptions.map(\.id) == ["loopback", "usb"])
         #expect(model.outputOptions.map(\.id) == ["hdmi", "usb"])
-        #expect(model.channelPairOptions.map(\.label) == ["1/2", "3/4", "5/6"])
+        #expect(model.inputFirstChannelOptions == [0, 1, 2, 3, 4])
     }
 
     @Test func choosingTheOutputDeviceAsInputClearsTheOutput() {
@@ -226,7 +230,8 @@ import Testing
 
         #expect(model.selectedOutputUID == nil)
         #expect(model.outputOptions.map(\.id) == ["hdmi", "loopback"])
-        #expect(model.channelPairOptions == [.first])
+        #expect(model.inputMap == InputChannelMap(left: 0, right: 1))
+        #expect(model.inputFirstChannelOptions == [0])
         #expect(!model.canStart)
     }
 
@@ -266,7 +271,8 @@ import Testing
 
     @Test func selectionSurvivesANewModelInstanceAndResolvesByUID() async {
         let first = harness.makeSelectedModel()
-        first.selectPair(ChannelPair(left: 4, right: 5))
+        first.setFirstInputChannel(4)
+        first.setInputChannel(.lfe, to: 2)
         first.setIntensity(0.25)
         first.setSmall(.center, isSmall: true)
         first.setCrossover(120)
@@ -279,7 +285,7 @@ import Testing
 
         #expect(second.selectedInputUID == "loopback")
         #expect(second.selectedOutputUID == "usb")
-        #expect(second.selectedPair == ChannelPair(left: 4, right: 5))
+        #expect(second.inputMap == InputChannelMap(channels: [4, 5, nil, 2, nil, nil, nil, nil])!)
         #expect(second.intensity == 0.25)
         #expect(second.smallSpeakers == .center)
         #expect(second.crossoverHz == 120)
@@ -309,9 +315,9 @@ import Testing
         let model = harness.makeSelectedModel()
         await model.start()
         model.setMenuVisible(true)
-        harness.engine.routeMeters = RouteMeters(inputPeak: [0.5, 0], inputRms: [0.25, 0])
+        harness.engine.routeMeters = RouteMeters(inputPeak: [0.5, 0, 0, 0, 0, 0, 0, 0], inputRms: [0.25, 0, 0, 0, 0, 0, 0, 0])
         harness.meterScheduler.fire()
-        harness.engine.routeMeters = RouteMeters(inputPeak: [0.1, 0], inputRms: [0.05, 0])
+        harness.engine.routeMeters = RouteMeters(inputPeak: [0.1, 0, 0, 0, 0, 0, 0, 0], inputRms: [0.05, 0, 0, 0, 0, 0, 0, 0])
 
         harness.clock.advance(1.4)
         harness.meterScheduler.fire()
@@ -352,12 +358,13 @@ import Testing
 
         #expect(english.counters.map(\.value) == [
             "Running", "10.0 / 20.0 ms", "-2.5 ppm", "1.000012", "1234567", "2", "0", "3 / 4", "12.3 ms",
-            "2 (last +512.0 frames at 3725.5 s)", "0",
+            "2 (last +512.0 frames at 3725.5 s)", "0", "0", "0", "0", "0",
         ])
         #expect(german.counters.map(\.label) == [
             "Zustand", "F\u{00FC}llstand / Ziel", "Drift", "Verh\u{00E4}ltnis", "Unterl\u{00E4}ufe", "\u{00DC}berl\u{00E4}ufe",
             "Verworfene \u{00DC}bersch\u{00FC}sse", "\u{00DC}berlastungen ein / aus", "Interne Latenz",
-            "L\u{00FC}cken Eingang", "L\u{00FC}cken Ausgang",
+            "L\u{00FC}cken Eingang", "L\u{00FC}cken Ausgang", "Moduswechsel", "Gegl\u{00E4}ttete Eingangsn\u{00E4}hte",
+            "\u{00DC}bersprungene Eingangsn\u{00E4}hte", "Einblendungen nach Ausgangsl\u{00FC}cken",
         ])
         #expect(german.counters[1].value == "10,0 / 20,0 ms")
         #expect(german.counters[9].value == "2 (zuletzt +512,0 Frames bei 3725,5 s)")
@@ -372,9 +379,9 @@ import Testing
         harness.engine.simulate(.running)
         harness.tick(seconds: 1)
 
-        #expect(model.counters.last?.id == .counterOutputGaps)
-        #expect(model.counters.last?.label == "Output gaps")
-        #expect(model.counters.last?.value == "1 (last -256.0 frames at 12.3 s)")
+        let row = model.counters.first { $0.id == .counterOutputGaps }
+        #expect(row?.label == "Output gaps")
+        #expect(row?.value == "1 (last -256.0 frames at 12.3 s)")
     }
 
     @Test func idleCountersShowUnavailableFill() {
