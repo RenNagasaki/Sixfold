@@ -45,6 +45,7 @@ portal derives progress and status from the checkboxes.
 - [ ] Profiles (routes + settings), switch from the menu bar
 - [ ] Autostart at login
 - [ ] Restore the enabled routes on app launch (user toggle persisted; a route whose device is missing waits for it)
+- [ ] Format detection robust against short sounds (minimum level above -80 dBFS, sustained activity before switching), so notification sounds no longer toggle a stereo route into passthrough
 
 ## M5: Music mode
 
