@@ -32,10 +32,6 @@ int32_t validateParameters(const SfRouteConfig& config) {
     return validateDetectHold(config.detect_hold_sec);
 }
 
-bool isPresent(const std::optional<DeviceDescription>& device, DeviceId id) {
-    return device.has_value() && device->alive && device->id == id;
-}
-
 bool hasDuplicateMapEntry(const SfRouteConfig& config) {
     for (int i = 0; i < SF_OUTPUT_CHANNELS; ++i) {
         for (int j = i + 1; j < SF_OUTPUT_CHANNELS; ++j) {
@@ -126,47 +122,81 @@ int32_t validateDetectHold(float seconds) {
     return inRange(seconds, 5.0f, 60.0f) ? SF_OK : SF_ERR_INVALID_ARGUMENT;
 }
 
-int32_t validateRoute(const SfRouteConfig* config, const std::optional<DeviceDescription>& input,
-                      const std::optional<DeviceDescription>& output) {
+int32_t validateRouteConfig(const SfRouteConfig* config) {
     if (config == nullptr) {
         return SF_ERR_INVALID_ARGUMENT;
     }
     if (int32_t result = validateParameters(*config); result != SF_OK) {
         return result;
     }
-    if (config->input_device == config->output_device) {
-        return SF_ERR_INVALID_ARGUMENT;
-    }
-    if (!isPresent(input, config->input_device) || !isPresent(output, config->output_device)) {
-        return SF_ERR_DEVICE_NOT_FOUND;
-    }
-
-    const std::uint32_t inputChannels = input->channelCount(Scope::Input);
-    const std::uint32_t outputChannels = output->channelCount(Scope::Output);
-    if (config->input_left >= inputChannels || config->input_right >= inputChannels) {
-        return SF_ERR_CHANNEL_OUT_OF_RANGE;
-    }
-    for (std::uint32_t channel : config->input_extra) {
-        if (channel != SF_CHANNEL_NONE && channel >= inputChannels) {
-            return SF_ERR_CHANNEL_OUT_OF_RANGE;
-        }
-    }
-    for (std::uint32_t channel : config->output_map) {
-        if (channel >= outputChannels) {
-            return SF_ERR_CHANNEL_OUT_OF_RANGE;
-        }
-    }
     if (hasDuplicateMapEntry(*config) || hasDuplicateInput(*config)) {
         return SF_ERR_INVALID_ARGUMENT;
     }
+    return SF_OK;
+}
 
-    const std::vector<std::uint32_t> inputChannelsUsed = wiredInputChannels(*config);
-    if (!usedStreamIsFloat32(*input, Scope::Input, inputChannelsUsed.data(), inputChannelsUsed.size()) ||
-        !usedStreamIsFloat32(*output, Scope::Output, config->output_map, SF_OUTPUT_CHANNELS) ||
-        !rateRatioSupported(input->nominalRate, output->nominalRate)) {
-        return SF_ERR_FORMAT_UNSUPPORTED;
+int32_t validatePresence(const std::optional<DeviceDescription>& device, const std::string& uid) {
+    return device.has_value() && device->alive && device->uid == uid ? SF_OK : SF_ERR_DEVICE_NOT_FOUND;
+}
+
+int32_t validateInputChannels(const SfRouteConfig& config, const DeviceDescription& input) {
+    const std::uint32_t channels = input.channelCount(Scope::Input);
+    if (config.input_left >= channels || config.input_right >= channels) {
+        return SF_ERR_CHANNEL_OUT_OF_RANGE;
+    }
+    for (std::uint32_t channel : config.input_extra) {
+        if (channel != SF_CHANNEL_NONE && channel >= channels) {
+            return SF_ERR_CHANNEL_OUT_OF_RANGE;
+        }
     }
     return SF_OK;
+}
+
+int32_t validateInputFormat(const SfRouteConfig& config, const DeviceDescription& input) {
+    const std::vector<std::uint32_t> used = wiredInputChannels(config);
+    return usedStreamIsFloat32(input, Scope::Input, used.data(), used.size()) ? SF_OK : SF_ERR_FORMAT_UNSUPPORTED;
+}
+
+int32_t validateOutputChannels(const std::uint32_t* outputMap, const DeviceDescription& output) {
+    const std::uint32_t channels = output.channelCount(Scope::Output);
+    for (int c = 0; c < SF_OUTPUT_CHANNELS; ++c) {
+        if (outputMap[c] >= channels) {
+            return SF_ERR_CHANNEL_OUT_OF_RANGE;
+        }
+    }
+    return SF_OK;
+}
+
+int32_t validateOutputFormat(const std::uint32_t* outputMap, const DeviceDescription& output) {
+    return usedStreamIsFloat32(output, Scope::Output, outputMap, SF_OUTPUT_CHANNELS) ? SF_OK
+                                                                                      : SF_ERR_FORMAT_UNSUPPORTED;
+}
+
+int32_t validateRateRatio(double inputRate, double outputRate) {
+    return rateRatioSupported(inputRate, outputRate) ? SF_OK : SF_ERR_FORMAT_UNSUPPORTED;
+}
+
+int32_t validateRoute(const SfRouteConfig* config, const std::string& inputUid, const std::string& outputUid,
+                      const std::optional<DeviceDescription>& input, const std::optional<DeviceDescription>& output) {
+    if (int32_t result = validateRouteConfig(config); result != SF_OK) {
+        return result;
+    }
+    if (validatePresence(input, inputUid) != SF_OK || validatePresence(output, outputUid) != SF_OK) {
+        return SF_ERR_DEVICE_NOT_FOUND;
+    }
+    if (int32_t result = validateInputChannels(*config, *input); result != SF_OK) {
+        return result;
+    }
+    if (int32_t result = validateOutputChannels(config->output_map, *output); result != SF_OK) {
+        return result;
+    }
+    if (int32_t result = validateInputFormat(*config, *input); result != SF_OK) {
+        return result;
+    }
+    if (int32_t result = validateOutputFormat(config->output_map, *output); result != SF_OK) {
+        return result;
+    }
+    return validateRateRatio(input->nominalRate, output->nominalRate);
 }
 
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace sixfold::engine {
@@ -21,6 +22,7 @@ struct StreamDescription {
 
 struct DeviceDescription {
     DeviceId id = 0;
+    std::string uid;
     bool alive = false;
     double nominalRate = 0.0;
     std::vector<StreamDescription> inputStreams;

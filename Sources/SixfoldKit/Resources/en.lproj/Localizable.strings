@@ -14,7 +14,11 @@
 "menu.output.channelFor" = "Output channel for %@";
 "menu.device.none" = "Choose a device";
 "menu.device.missing" = "Device not connected";
-"menu.route.toggle" = "Upmix active";
+"menu.route.toggle" = "Route on";
+"menu.route.toggleFor" = "Switch %@ on or off";
+"route.label" = "%@ -> %@";
+"menu.settings" = "Settings...";
+"menu.empty" = "No routes yet. Add one in Settings.";
 "menu.intensity" = "Intensity";
 "menu.intensity.subtle" = "Subtle";
 "menu.intensity.enveloping" = "Enveloping";
@@ -33,6 +37,17 @@
 "status.notRunning" = "Not running";
 "status.setting.auto" = "auto";
 "status.setting.manual" = "manual";
+"status.off" = "Off";
+"status.waitingDevice" = "Waiting for device";
+"status.waitingFormat" = "Waiting for a supported format";
+"status.withReason" = "%1$@ (%2$@)";
+"reason.deviceLost" = "device disconnected";
+"reason.formatChanged" = "sample rate or format changed";
+"reason.deviceNotFound" = "device not found";
+"reason.channelOutOfRange" = "channels missing on the device";
+"reason.formatUnsupported" = "format not supported";
+"reason.deviceStartFailed" = "device could not be started";
+"reason.errorCode" = "error %@";
 "inputFormat.none" = "No signal";
 "inputFormat.stereo" = "Stereo";
 "inputFormat.5_1" = "5.1";
@@ -47,6 +62,29 @@
 "menu.soak.toggle" = "Soak log";
 "menu.soak.file" = "Log file: %@";
 "menu.quit" = "Quit Sixfold";
+
+"settings.title" = "Sixfold Settings";
+"settings.routes" = "Routes";
+"settings.outputs" = "Outputs";
+"settings.addRoute" = "Add route";
+"settings.add" = "Add";
+"settings.cancel" = "Cancel";
+"settings.removeRoute" = "Remove route";
+"settings.noSelection" = "Select a route or an output.";
+"settings.noRoutes" = "No routes yet. Add a route from an input device to an output device.";
+"settings.devices" = "Devices";
+"settings.locked.route" = "Switch the route off to change its devices or input channels.";
+"settings.locked.output" = "Switch off every route on this output to change its output channels.";
+"warning.feedback" = "This route reads and writes channels %@ of the same device. If the device passes its output back to its input (Loopback, BlackHole), this causes loud feedback.";
+"settings.testtone.hint" = "Test tones need a route on this output that is switched on.";
+"settings.limiter" = "Limiter";
+"settings.bassManagement" = "Bass management";
+"settings.routeOutput" = "Output";
+"settings.routeOutput.channels" = "%@: channels %@";
+"settings.routeOutput.edit" = "Edit output...";
+"settings.levels.route" = "Route levels (before the output mix)";
+"settings.levels.output" = "Output levels (after the limiter)";
+"settings.output.routes" = "Routes: %@";
 
 "channel.left" = "left";
 "channel.right" = "right";
@@ -80,12 +118,21 @@
 "counter.seamFades" = "Input seams smoothed";
 "counter.seamsSkipped" = "Input seams skipped";
 "counter.gapFades" = "Output gap fade-ins";
+"counter.restarts" = "Automatic restarts";
+"counter.lastInterruption" = "Last interruption";
+"counter.lastError" = "Last start error";
+"counter.outputRoutes" = "Routes on this output";
+"counter.rate" = "Sample rate";
+"counter.buffer" = "Buffer";
+"counter.limiterEngagements" = "Limiter engagements";
+"counter.limiterMaxReduction" = "Largest limiter reduction";
+"counter.lookahead" = "Limiter lookahead";
 
 "state.idle" = "Stopped";
 "state.priming" = "Buffering";
 "state.running" = "Running";
-"state.deviceLost" = "Device lost";
-"state.formatChanged" = "Format changed";
+"state.waitingDevice" = "Waiting for device";
+"state.waitingFormat" = "Waiting for format";
 
 "format.hertz" = "%@ Hz";
 "format.ms" = "%@ ms";
@@ -97,17 +144,19 @@
 "format.percent" = "%@ %%";
 "format.gaps" = "%@ (last %@ frames at %@ s)";
 "format.seconds" = "%@ s";
+"format.db" = "%@ dB";
+"format.frames" = "%@ frames";
 "format.unavailable" = "-";
 
 "message.microphoneDenied" = "Microphone access is denied, so Sixfold only receives silence. Allow Sixfold in System Settings > Privacy & Security > Microphone.";
 "message.deviceUnavailable" = "The selected device is not available. Connect it or choose another device.";
-"message.routeStopped.deviceLost" = "Upmix stopped: a device was disconnected.";
-"message.routeStopped.formatChanged" = "Upmix stopped: the sample rate or format of a device changed.";
 "message.soakLogFailed" = "The soak log could not be written.";
 "message.outputMap.outOfRange" = "Output channel %@ for %@ does not exist on this device; it has %@ output channels.";
 "message.outputMap.duplicate" = "%@ and %@ both use output channel %@. Give each speaker its own channel.";
 "message.inputMap.outOfRange" = "Input channel %@ for %@ does not exist on this device; it has %@ input channels.";
 "message.inputMap.duplicate" = "%@ and %@ both use input channel %@. Give each role its own channel or set it to Not used.";
+"message.duplicateRoute" = "A route from %1$@ to %2$@ already exists.";
+"message.tooManyRoutes" = "%1$@ already has %2$@ routes, the most one output takes.";
 
 "error.deviceNotFound" = "The device was not found or is no longer available.";
 "error.channelOutOfRange" = "The selected channels do not exist on the device.";
@@ -115,6 +164,10 @@
 "error.deviceStartFailed" = "The audio device could not be started. Check that no other app uses it exclusively, then try again.";
 "error.alreadyRunning" = "Upmix is already running.";
 "error.notRunning" = "Upmix is not running.";
-"error.invalidArgument" = "A setting is out of range, or input and output are the same device.";
+"error.invalidArgument" = "A setting is out of range.";
+"error.tooManyRoutes" = "This output device already has the most routes it takes.";
+"error.routeNotFound" = "The engine no longer knows this route.";
+"error.duplicateRoute" = "A route with this input and output already runs.";
+"error.outputMapConflict" = "Another route on this output uses a different output channel assignment.";
 "error.notImplemented" = "This function is not available in this build.";
 "error.unknown" = "The engine reported an unexpected error (code %@).";

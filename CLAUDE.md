@@ -3,19 +3,20 @@
 As of: 2026-12-10
 
 - Product: open-source macOS menu bar app that upmixes stereo to 5.1 in real time and passes real 5.1/7.1
-  input through (auto-detected, manual override) (AGPL-3.0).
+  input through (auto-detected, manual override) (AGPL-3.0). Several routes (input -> output device) run at once,
+  summed per output device through a peak limiter, and restart by themselves after hot-plug or format changes.
 - Users: people who route desktop audio through virtual devices (Loopback, BlackHole) to a 5.1 interface.
 - Stack: C++20 DSP core and engine (CMake + SwiftPM), Swift (tools 6.0) / SwiftUI app, macOS 14.2+, arm64.
-- System boundary: CoreAudio HAL only (device list, IOProcs, property listeners); no network, no per-app capture.
+- System boundary: CoreAudio HAL only (device list, IOProcs, property listeners); no network; per-app capture via process taps is planned (M3.5).
 
 ## Units
 
 | Unit | What | Area file |
 |---|---|---|
 | `Sources/SixfoldCore` | C++ DSP core, no OS dependency, headers `include/sixfold/*.hpp` | `Sources/SixfoldCore/CLAUDE.md` |
-| `Sources/SixfoldEngine` | C++ engine on the HAL + C API `include/sixfold_engine.h` (only interface to Swift) | `Sources/SixfoldEngine/CLAUDE.md` |
-| `Sources/SixfoldKit` | Swift protocols + implementations: engine wrapper, devices, settings, soak log, view model, L10n | `Sources/SixfoldKit/CLAUDE.md` |
-| `Sources/SixfoldApp` | SwiftUI `MenuBarExtra`, wires Kit implementations by constructor injection | `Sources/SixfoldKit/CLAUDE.md` |
+| `Sources/SixfoldEngine` | C++ engine on the HAL: routes, output buses, control queue, restart policy; C API `include/sixfold_engine.h` (only interface to Swift) | `Sources/SixfoldEngine/CLAUDE.md`, `Sources/SixfoldEngine/include/CLAUDE.md` |
+| `Sources/SixfoldKit` | Swift protocols + implementations: engine wrapper, routes controller, device catalog, settings (`settings.v3` JSON, M1/M2 migration), soak log, menu and settings-window models, display texts, L10n | `Sources/SixfoldKit/CLAUDE.md` |
+| `Sources/SixfoldApp` | SwiftUI `MenuBarExtra` (route list) + settings window, wires Kit implementations by constructor injection | `Sources/SixfoldKit/CLAUDE.md` |
 | `tools/render` | `sixfold-render`: offline upmix of a stereo WAV to 6 channels (CMake only) | - |
 
 Tests: `Tests/CoreTests`, `Tests/EngineTests` (doctest, vendored in `ThirdParty/doctest`),
@@ -37,7 +38,8 @@ Tests: `Tests/CoreTests`, `Tests/EngineTests` (doctest, vendored in `ThirdParty/
 
 ## Conventions
 - Swift never runs on the audio thread; the audio thread never allocates, locks, logs or calls the OS
-  (details: `Sources/SixfoldEngine/CLAUDE.md`).
+  (details: `Sources/SixfoldEngine/CLAUDE.md`). The Kit calls `sf_engine_*` only from the main actor; inside the
+  engine every control call and all automatic restarts run on one serial control queue.
 - C API structs are append-only. All user-facing strings localized en + de. DI by constructor, protocols +
   implementations in the Kit, events via `AsyncStream`.
 - Tests are deterministic: simulated clocks (`Tests/CoreTests/clock_sim.hpp`), `FakeBackend` for the HAL.
@@ -57,17 +59,22 @@ Tests: `Tests/CoreTests`, `Tests/EngineTests` (doctest, vendored in `ThirdParty/
   grant: `tccutil reset Microphone dev.sixfold.Sixfold`. `swift run` attributes the permission to the
   terminal, not the app; test permission flows with the assembled app. The bundle id is a placeholder.
 - M6 (signed, hardened runtime) needs the `com.apple.security.device.audio-input` entitlement.
-- Same device as input and output is rejected (M3). Intel/universal binary is not built (M6).
+- Intel/universal binary is not built (M6).
 - The 1 ms callback-jitter drift test only meets 5 ppm from 30 s on: physical limit of the fill noise.
 
 Recipes (change type -> artifact chain):
 - New DSP stage: `Sources/SixfoldCore` unit + header (sources and tests are globbed by CMake; reconfigure picks
-  them up) -> `Tests/CoreTests` test (incl. zero-allocation check) -> wire into `route.cpp` ->
-  `Sources/SixfoldCore/CLAUDE.md` constants.
+  them up) -> `Tests/CoreTests` test (incl. zero-allocation check) -> wire into `route.cpp` (per route) or
+  `output_mix.cpp` (per output bus) -> `Sources/SixfoldCore/CLAUDE.md` constants.
 - New input role path: role index in `SF_INPUT_ROLES` order -> `Route` wired mask / detector groups ->
-  engine channel locations -> Kit `InputRole`/`InputChannelMap` -> menu picker + strings.
-- New engine parameter: append to `SfRouteConfig`/setter in `sixfold_engine.h` -> `validation.cpp` ->
-  `engine.cpp`/`c_api.cpp` -> `Tests/EngineTests` -> Kit `RouteTypes`/`RouteEngine` -> settings store ->
-  menu UI + `Localizable.strings` (en, de) -> Kit tests.
-- New stat: append to `SfStats` -> engine fills it -> Kit stats type -> diagnostics row + soak CSV column.
+  engine channel locations -> Kit `InputRole`/`InputChannelMap` -> input map editor
+  (`Sources/SixfoldApp/Editors.swift`) + strings.
+- New engine parameter: per route append to `SfRouteConfig` + `sf_engine_set_route_*`, per output
+  `sf_engine_set_output_*` (`sixfold_engine.h`) -> `validation.cpp` -> `engine.cpp` (store it in the route record
+  or bus so every restart re-applies it) / `c_api.cpp` -> `Tests/EngineTests` -> Kit `RouteTypes`/`RouteEngine` ->
+  `SixfoldSettings` (`RoutePreferences` / `OutputPreferences`) -> `RoutesController` -> `SettingsWindowModel` +
+  settings window editor (`Sources/SixfoldApp`) + `Localizable.strings` (en, de) -> Kit tests.
+- New stat: append to `SfStats` (per route; a counter also needs its restart base in `engine.cpp` `Counters`) or
+  `SfOutputStats` (per output) -> engine fills it -> Kit `RouteStats`/`OutputStats` -> `DisplayText` counter row +
+  soak CSV column.
 - New UI string: key in both `Sources/SixfoldKit/Resources/*.lproj/Localizable.strings`, accessed via `L10n`.

@@ -27,9 +27,16 @@ portal derives progress and status from the checkboxes.
 
 ## M3: Multiple routes
 
-- [ ] Several routes at once, summing into one output device
-- [ ] Device hot-plug and sample-rate changes without restarting the app
-- [ ] Same device as input and output
+- [x] Several routes at once, summing into one output device
+- [x] Device hot-plug and sample-rate changes without restarting the app
+- [x] Same device as input and output
+
+## M3.5: Per-app sources
+
+- [ ] Pick running apps (one or several) as route input via CoreAudio process taps and a private aggregate device
+- [ ] Per route: mute the app's original output or let it play on
+- [ ] Permission flow for "System Audio Recording" (NSAudioCaptureUsageDescription), en + de
+- [ ] App sources survive the app quitting and relaunching, like devices since M3
 
 ## M4: Calibration, profiles and app life cycle
 
@@ -37,6 +44,7 @@ portal derives progress and status from the checkboxes.
 - [ ] Test-signal wizard for speaker setup
 - [ ] Profiles (routes + settings), switch from the menu bar
 - [ ] Autostart at login
+- [ ] Restore the enabled routes on app launch (user toggle persisted; a route whose device is missing waits for it)
 
 ## M5: Music mode
 

@@ -1,96 +1,146 @@
 #pragma once
 
 #include "channel_map.hpp"
+#include "control_timer.hpp"
 #include "device_backend.hpp"
 #include "sixfold_engine.h"
 
+#include "sixfold/output_mix.hpp"
 #include "sixfold/route.hpp"
 
 #include <dispatch/dispatch.h>
 
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace sixfold::engine {
 
-// The C API behind SixfoldEngine. All public calls come from one control thread. Device listeners
-// run on a private serial queue and only record the event and queue the stop work there.
+// The C API behind SixfoldEngine: routes by id, one output bus per output device UID.
+// Threads: every control call and all automatic work (debounce, retries, restarts, teardown) run on the
+// serial control queue. Device listeners run on the serial events queue; they only stop IOProcs at once
+// and post the event to the control queue. get_* read under the registry lock without the control queue.
+// Lock order: engine mutex, then registry lock.
 class Engine {
 public:
     static constexpr double kStopWaitSec = 0.100;
+    static constexpr double kLastRouteWaitSec = 0.200;
+    static constexpr double kDebounceSec = 0.200;
+    static constexpr double kRetrySec = 2.0;
 
-    explicit Engine(std::unique_ptr<DeviceBackend> backend);
+    Engine(std::unique_ptr<DeviceBackend> backend, std::unique_ptr<ControlTimer> timer);
     ~Engine();
     Engine(const Engine&) = delete;
     Engine& operator=(const Engine&) = delete;
 
-    int32_t start(const SfRouteConfig& config);
-    int32_t stop();
-    int32_t setIntensity(float intensity);
-    int32_t setBassManagement(std::uint32_t smallMask, float crossoverHz, float lfeGainDb);
-    int32_t setTestTone(int32_t channel);
-    int32_t setMode(int32_t mode);
-    int32_t setDetectHold(float seconds);
-    void getStats(SfStats& stats);
-    void getMeters(SfMeters& meters);
+    int32_t addRoute(const SfRouteConfig* config, const char* inputUid, const char* outputUid, SfRouteId* route);
+    int32_t removeRoute(SfRouteId route);
+    int32_t setRouteIntensity(SfRouteId route, float intensity);
+    int32_t setRouteMode(SfRouteId route, int32_t mode);
+    int32_t setRouteDetectHold(SfRouteId route, float seconds);
+    int32_t setOutputBassManagement(const char* outputUid, std::uint32_t smallMask, float crossoverHz,
+                                    float lfeGainDb);
+    int32_t setOutputTestTone(const char* outputUid, int32_t channel);
+    int32_t getRouteStats(SfRouteId route, SfStats& stats);
+    int32_t getRouteMeters(SfRouteId route, SfMeters& meters);
+    int32_t getOutputStats(const char* outputUid, SfOutputStats& stats);
+    int32_t getOutputMeters(const char* outputUid, SfOutputMeters& meters);
 
-    // Runs everything queued on the event queue so far, including stop work queued by it.
+    // Test support: runs the events queue and the control queue twice each, in that order.
     void drainEvents();
+    // Listener contexts not yet freed (device watches).
+    std::size_t listenerContexts() const { return contexts_.load(std::memory_order_acquire); }
+    static IOProcCallback outputCycleCallback();
+    // Called inside every output cycle, between the epoch increments; the hook may block.
+    void setOutputCycleHook(void (*hook)(void*), void* ctx);
 
 private:
-    enum class Phase { Idle, Active, StoppedDeviceLost, StoppedFormatChanged };
+    static constexpr std::size_t kSlots = SF_MAX_ROUTES_PER_OUTPUT;
 
-    struct ActiveRoute;
-    struct RouteEvents;
-    struct ListenerSide {
-        RouteEvents* events;
-        bool input;
+    struct Counters;
+    struct LiveRoute;
+    struct RouteRecord;
+    struct OutputBus;
+    struct WatchCtx;
+    struct Watch {
+        DeviceId device = 0;
+        std::vector<ListenerToken> tokens;
+        WatchCtx* ctx = nullptr;
     };
-    // Lives as long as the engine: a stale event of an old route may still arrive with it.
-    struct RouteEvents {
-        Engine* engine;
-        std::uint64_t generation;
-        std::atomic<int> reason{0};
-        ListenerSide inputSide{this, true};
-        ListenerSide outputSide{this, false};
+    struct EventItem;
 
-        RouteEvents(Engine* e, std::uint64_t g) : engine(e), generation(g) {}
-    };
+    template <typename Work>
+    int32_t onControl(Work&& work);
 
     static void onInputCycle(void* ctx, const IOCycle& cycle);
     static void onOutputCycle(void* ctx, const IOCycle& cycle);
     static void onProperty(void* ctx, PropertyKind kind);
-    static void runStopWork(void* ctx);
+    static void runEvent(void* raw);
+    static void freeWatchCtx(void* raw);
 
-    void stopWork(const RouteEvents& events);
-    void teardown(bool fade);
-    bool registerListeners(DeviceId device, ListenerSide& side, std::vector<ListenerToken>& tokens);
-    UpmixParams params() const;
+    // Events queue.
+    void stopNow(const std::string& uid);
+    void stopLostNow();
+    void countOverload(const std::string& uid);
+    void post(WatchCtx* ctx, PropertyKind kind);
+
+    // Control queue.
+    int32_t addRouteOnControl(const SfRouteConfig& config, const std::string& inputUid, const std::string& outputUid,
+                              SfRouteId& route);
+    int32_t removeRouteOnControl(SfRouteId route);
+    void handleEvent(WatchCtx* ctx, PropertyKind kind);
+    void retryAll();
+    void startBus(OutputBus& bus);
+    void startRoute(RouteRecord& route);
+    void interruptRoute(RouteRecord& route, int32_t reason);
+    void interruptBus(OutputBus& bus, int32_t reason);
+    void interruptUid(const std::string& uid, int32_t reason);
+    void sweepLost();
+    void fadeOutAndDetach(const std::vector<RouteRecord*>& routes, const std::vector<OutputBus*>& endingBuses);
+    void setWaiting(RouteRecord& route, int32_t state, int32_t error);
+    void scheduleDebounce(const std::string& uid);
+    void updateRetryTimer();
+    void syncWatches();
+    bool ensureWatch(const std::string& uid, DeviceId device);
+    void unregisterWatch(const std::string& uid);
+    void shutdown();
+    std::optional<DeviceDescription> resolve(const std::string& uid);
+    bool outputRunning(OutputBus& bus);
+    static void quiesce(const OutputBus& bus);
+    UpmixParams params(const RouteRecord& route) const;
 
     std::unique_ptr<DeviceBackend> backend_;
-    dispatch_queue_t queue_;
+    std::unique_ptr<ControlTimer> timer_;
+    dispatch_queue_t control_ = nullptr;
+    dispatch_queue_t events_ = nullptr;
 
-    std::mutex mutex_;
-    Phase phase_ = Phase::Idle;
-    std::atomic<std::uint64_t> generation_{0};
-    std::unique_ptr<ActiveRoute> route_;
-    std::vector<std::unique_ptr<RouteEvents>> events_;
+    // Guards the IOProc running flags: immediate stops on the events queue against starts and stops on the
+    // control queue.
+    std::mutex engineMutex_;
+    // Guards the route and bus maps and every field get_* reads that is not atomic.
+    mutable std::mutex registry_;
+    std::map<SfRouteId, std::unique_ptr<RouteRecord>> routes_;
+    std::map<std::string, std::unique_ptr<OutputBus>> buses_;
 
-    float intensity_ = 0.5f;
-    std::uint32_t smallMask_ = 0;
-    float crossoverHz_ = 80.0f;
-    float lfeGainDb_ = 0.0f;
-    int32_t testTone_ = -1;
-    int32_t mode_ = SF_MODE_AUTO;
-    float detectHoldSec_ = 10.0f;
+    // Control queue only.
+    SfRouteId nextId_ = 1;
+    std::map<std::string, Watch> watches_;
+    std::unique_ptr<WatchCtx> deviceListCtx_;
+    std::optional<ListenerToken> deviceListToken_;
+    std::map<std::string, ControlTimer::TimerId> debounce_;
+    std::optional<ControlTimer::TimerId> retryTimer_;
+    bool shutdown_ = false;
 
-    std::atomic<std::uint64_t> inputOverloads_{0};
-    std::atomic<std::uint64_t> outputOverloads_{0};
+    std::atomic<std::size_t> contexts_{0};
+    std::atomic<void (*)(void*)> hook_{nullptr};
+    std::atomic<void*> hookCtx_{nullptr};
 };
 
 }

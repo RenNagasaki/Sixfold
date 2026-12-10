@@ -19,7 +19,8 @@ Root: [CLAUDE.md](../../CLAUDE.md).
   12 ms delay, 7 kHz low-pass, 3-stage Schroeder allpass chains (left 1.3/2.9/4.7 ms, right 1.9/3.7/5.3 ms,
   coefficient 0.5), `Ls = a*D1(S)`, `Rs = -a*D2(S)`, `a = 0.7071 * intensity`. Intensity 0 = plain L/R.
 - Bass management: LR4 crossover per small channel (`small_mask`), LFE = LFE gain * sum of the low-passes.
-- Test tone: 1 kHz (LFE 50 Hz) sine at 0.1 RMS, 20 ms fades, replaces the program on all outputs.
+- Test tone (`TestTone`): 1 kHz (LFE 50 Hz) sine at 0.1 RMS, 20 ms fades, replaces the program on all outputs.
+  It runs in `OutputMix` (see below), not in `Route`.
 - Parameter smoothing: `SmoothedValue` tau 5 ms. Fades: raised cosine.
 
 ## Multichannel (M2)
@@ -40,7 +41,7 @@ Root: [CLAUDE.md](../../CLAUDE.md).
   forced mode, or in auto passthrough while 5.1/7.1 is detected. A new target during a crossfade reverses over
   the frames already elapsed (Fade semantics). Priming (also after an underrun) snaps crossfade and fold, no
   switch counted. Mode is an atomic applied at output block start; `RouteStats::crossfadeStartFrame` is the
-  output frame (counted from prepare) where the last crossfade started. Test tone still replaces both after the mix.
+  output frame (counted from prepare) where the last crossfade started.
 - Input seams (`SeamQueue`, 16 entries, wait-free, overflow drops the oldest): `push(..., seamBefore)` and an
   overrun short write (at the cut) enqueue the written-frame position. `SeamDip` on the output thread, applied to
   the input frames after the ring read and before the resampler: fall 2.5 ms ending at the seam (shortened to the
@@ -54,3 +55,25 @@ Root: [CLAUDE.md](../../CLAUDE.md).
 - Output gap: `pull(..., gapBefore)` fades the block in over 2.5 ms (separate multiplicative `Fade`); no-op while
   priming or after the stop fade.
 - Measured (core tests): pull with 8 roles at 32-frame blocks about 6 us mean, 50 us max (block 667 us).
+
+## Output bus (M3)
+- `OutputMix` (`output_mix.hpp`) = the DSP of one output device shared by up to 8 routes
+  (`SF_MAX_ROUTES_PER_OUTPUT`). `prepare(outputRate, maxBlock)` on the control thread before the object is linked
+  (resets tone, limiter and counters; a restart builds a new object). Output thread per cycle: `begin(frames)`
+  zeroes the accumulator, `add(out6, frames)` sums one route's 6-channel block at unity gain, `finish(out6,
+  frames)` runs test tone (replaces the summed program), limiter, post-limiter meter and copies out.
+- Control side: `setTestTone` (also cancels a fade-out request), `requestToneFadeOut` + `isToneSilent` (true once
+  a `finish` after the last tone change rendered no tone), `readMeter` (single reader, one window behind like
+  `Route::readMeters`), atomics `limiterEngagements`, `limiterMaxReductionDb`, `lookaheadFrames`/`lookaheadMs`,
+  `renderedFrames` (frames finished since prepare; the engine waits on it for the limiter tail).
+- `PeakLimiter` (`peak_limiter.hpp`): linked (one gain for all channels, 6 on the bus, up to 8), y[n] = g[n] *
+  x[n - L]. Ceiling `kCeiling` 0.98855 (-0.1 dBFS sample peak, not true peak), lookahead L = round(1.5 ms *
+  rate) frames (72 at 48 kHz, 144 at 96 kHz), release time constant 100 ms. A sample above the ceiling enters the
+  window L frames before it is output; the gain falls with the slope that reaches the required gain exactly then
+  (no step larger than (1 - g_target) / L), holds while overs remain in the window, then releases exponentially
+  and snaps to exactly 1.0 once 1 - g < 1e-6. While the gain is 1 the output is the bitwise delayed input.
+  Engagement = gain leaving exactly 1; `maxReductionDb` since prepare/reset. Fixed buffers, no allocation.
+- A +6 dBFS burst gives 6.12 dB reduction and snaps back to 1 about 1.31 s after the last over-ceiling sample;
+  within 1 % of 1 after 500 ms. Below the ceiling the bus is the bitwise delayed sum.
+- Measured (core tests, one run): `OutputMix` plus 8 `Route::pull` at 32-frame blocks with the limiter engaged
+  about 43 us mean, 170 us max (block 667 us).

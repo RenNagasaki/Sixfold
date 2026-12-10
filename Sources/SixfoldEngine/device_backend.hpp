@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <string>
 
 namespace sixfold::engine {
 
@@ -26,7 +27,7 @@ struct IOCycle {
 
 using IOProcCallback = void (*)(void* ctx, const IOCycle& cycle);
 
-enum class PropertyKind { Alive, NominalRate, StreamFormat, StreamConfiguration, ProcessorOverload };
+enum class PropertyKind { Alive, NominalRate, StreamFormat, StreamConfiguration, ProcessorOverload, DeviceList };
 
 using PropertyListener = void (*)(void* ctx, PropertyKind kind);
 
@@ -45,6 +46,8 @@ public:
     virtual ~DeviceBackend() = default;
 
     virtual std::optional<DeviceDescription> describe(DeviceId id) = 0;
+    // The device that currently has this UID, if any (a returning device may get a new id).
+    virtual std::optional<DeviceId> deviceForUID(const std::string& uid) = 0;
     virtual std::optional<BufferFrameSizeRange> bufferFrameSizeRange(DeviceId id) = 0;
 
     virtual std::optional<IOProcHandle> createIOProc(DeviceId id, IOProcCallback callback, void* ctx) = 0;
@@ -56,6 +59,9 @@ public:
 
     virtual std::optional<ListenerToken> addListener(DeviceId id, PropertyKind kind, dispatch_queue_t queue,
                                                      PropertyListener callback, void* ctx) = 0;
+    // Fires with PropertyKind::DeviceList when devices appear or disappear; removed with removeListener.
+    virtual std::optional<ListenerToken> addDeviceListListener(dispatch_queue_t queue, PropertyListener callback,
+                                                               void* ctx) = 0;
     // An event queued before removeListener returned can still run on the queue afterwards;
     // drain the queue before freeing ctx.
     virtual void removeListener(ListenerToken token) = 0;

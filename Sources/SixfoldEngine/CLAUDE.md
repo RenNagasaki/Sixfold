@@ -1,57 +1,86 @@
 # SixfoldEngine (C++ engine, C API)
 
-Root: [CLAUDE.md](../../CLAUDE.md).
+Root: [CLAUDE.md](../../CLAUDE.md). C API (calls, errors, states, stats, validation): [include/CLAUDE.md](include/CLAUDE.md).
 
-## C API (`sixfold_engine.h`)
-- All `sf_engine_*` calls come from ONE non-audio thread (the main actor, through the Kit's `CoreRouteEngine`). Errors are `SF_*` codes;
-  the header comments are the contract for each call. Append-only: `SfStats`/`SfMeters` fields are only
-  ever appended (Swift imports the plain C structs, no C++ interop).
-- States: `IDLE -> start -> PRIMING -> RUNNING`; device loss or a format/rate/channel change ->
-  `STOPPED_DEVICE_LOST` / `STOPPED_FORMAT_CHANGED` (devices stopped, no auto restart in M1).
-  `stop` from PRIMING/RUNNING fades out (20 ms), stops devices, returns IDLE; from STOPPED_* tears down.
-- `SfRouteConfig`: input roles L/R (`input_left/right`, equal allowed) plus `input_extra[6]` (C LFE Ls Rs Lb Rb,
-  `SF_CHANNEL_NONE` = unwired), `output_map[6]` (device channel per L R C LFE Ls Rs, distinct), intensity 0..1,
-  `small_mask`, crossover 40..200 Hz, LFE gain -20..+10 dB, safety 0..20 ms, `mode` (auto/upmix/passthrough),
-  `detect_hold_sec` 5..60. Same device for input and output is rejected in M1 (M3 item). Rate ratio must be
-  within 0.25..4 (e.g. 192k <-> 48k is rejected).
-- Validation order (`validateRoute`, first failure wins): parameters (intensity, bass management, safety, mode,
-  hold; NaN/inf rejected) -> same device -> device present and alive -> L/R range -> extras range (skipping
-  `SF_CHANNEL_NONE`) -> output map range -> output map duplicates -> extras duplicates (equal to L, R or another
-  extra) -> float32 for every wired input role and the output map, rate ratio.
-- Setters validate in any state and apply live (smoothed; mode with the route's 100 ms crossfade, hold applies to
-  the frames already counted). Values set in IDLE are overridden by the next start's config. `Route::prepare`
-  resets mode and hold, so start applies them right after it. No setter and no format or fold change ever stops
-  or starts a device. `sf_engine_get_meters` starts a new window and has a single reader.
+## Structure (M3)
+- `Engine` (`engine.hpp`) holds routes by id (`RouteRecord`, ids monotonic from 1) and one `OutputBus` per output
+  UID: output IOProc, `OutputMix`, output map, bass settings, test tone, 8 atomic route slots
+  (`std::atomic<LiveRoute*>`), an epoch. `LiveRoute` = one prepared run of a route: `Route`, scratch blocks, its own
+  input IOProc (ctx = the LiveRoute). Two routes from one input device = two input IOProcs; input == output device =
+  an input and an output IOProc on one device.
+- Output cycle: zero the device buffers, per bus chunk `OutputMix::begin`, `Route::pull` of every non-null slot into
+  its scratch + `add`, `finish`, write the mapped channels. The output-gap flag goes to every route's `pull`. Bus
+  chunk = output buffer range max clamped to `Route::kMaxBlockFrames`; every route on the bus is prepared with
+  `maxBlock >=` the chunk. Overload counters: input per route, output per bus.
+- Quiescence: the bus epoch (`std::atomic<uint64_t>`, seq_cst) is incremented on output IOProc entry and exit. After
+  clearing a slot the control queue reads it once: even -> no cycle holds the pointer; odd -> wait until it changes
+  (no timeout; a stopped IOProc never leaves it odd).
+- A (re)prepare never runs on a linked object: a restart builds a new `LiveRoute` / `OutputMix`, prepares it
+  unlinked and swaps it in under the registry lock; the old one is freed afterwards on the control queue.
+- Joining a running bus primes and fades in without touching the other slots. Removing a route: `requestStop`, wait
+  for silence (real time, <= 100 ms), clear the slot, quiesce, stop and destroy its input IOProc, free. Removing the
+  last route also fades the bus tone out and waits until the bus rendered L more frames (limiter tail), bounded by
+  200 ms in total, then stops and destroys the output IOProc. A bus runs while its output device is usable, even
+  when all its routes wait.
 
-## Threading and audio-thread rules
-- Audio thread = the HAL IOProc threads (`CoreAudioBackend` creates IOProcs with a NULL dispatch queue,
-  so callbacks run on the HAL thread). On them: no allocation, locks, syscalls, logging, ObjC or Swift.
-  Tests assert zero allocations in `process`/`write`/`read`/`update`/`estimate` (`AllocationScope`).
-- Input and output IOProcs share only lock-free state: the ring buffer, `FillEstimator` (seqlock; both
-  sides pass the callback's `nowSec`), atomics for parameters and stats, the double-buffered `Meter`.
-- Property listeners (alive, nominal rate, stream format, channel count) run on the serial queue
-  `sixfold.engine.events`; their stop work only stops devices and sets the state. Full teardown (remove
-  listeners, drain the queue twice, stop, destroy IOProcs) happens on the next control call, never inside
-  a listener. Generation numbers discard events of an earlier start.
+## Threads, queues and locks
+- Audio thread = the HAL IOProc threads (`CoreAudioBackend` creates IOProcs with a NULL dispatch queue). On them: no
+  allocation, locks, syscalls, logging, ObjC or Swift. Tests assert zero allocations in the input and output cycle
+  (3 routes on a bus) and in `process`/`write`/`read`/`update`/`estimate` (`AllocationScope`).
+- Input and output IOProcs of a route share only lock-free state: ring buffer, `FillEstimator` (seqlock; both sides
+  pass the callback's `nowSec`), atomics for parameters and stats, double-buffered meters.
+- Control queue `sixfold.engine.control` (serial): every public control call runs there (`dispatch_sync`), plus all
+  automatic work (debounce, retries, restarts, teardown) and timer callbacks. Listeners run on the serial queue
+  `sixfold.engine.events` and only `dispatch_async` to the control queue, never the reverse.
+- Engine mutex: guards the IOProc running flags (immediate stops on the events queue against starts and stops on the
+  control queue). Registry lock: guards the route and bus maps and every non-atomic field `get_*` read; the control
+  queue takes it only to link, unlink or free, never across a device start or a fade wait. Lock order: engine mutex,
+  then registry lock.
+- Time: injected `ControlTimer` (`control_timer.hpp`, one-shot callbacks on the control queue; dispatch timers in
+  production, `ManualControlTimer` (`Tests/EngineTests/manual_timer.hpp`) in tests). The only real-time waits are
+  the bounded silence waits on route removal. Test hooks in `engine_internal.hpp` (`createWithBackend(backend,
+  timer)`, `drainEvents`, `listenerContextCount`, `setOutputCycleHook`); `FakeBackend` records the dispatch queue
+  label of every call.
+
+## Device watches and restart policy
+- One watch per device UID used by any route (input or output), kept in sync with the route set (`syncWatches`):
+  listeners for alive, nominal rate, stream format, stream configuration and processor overload on the resolved
+  device, plus one device-list listener on the system object. A watch context carries an active flag; events of a
+  removed watch are dropped. Contexts are freed on the control queue after `removeListener`, a drain of the events
+  queue and one more control turn, so their count stays bounded over any number of restarts.
+- Immediate stops (events queue, engine mutex, only `stop`, never free, unlink or start): a format event on a device
+  stops the input IOProcs of its routes (they fade over what is left in the ring) and, for an output device, the
+  output IOProc and the input IOProcs of all its routes. Alive false or a device-list change stops every IOProc on a
+  device whose UID no longer resolves to the same AudioObjectID.
+- Control queue then: format event -> interrupt the affected routes and bus (`WAITING_FORMAT`, last interruption
+  format changed) and start a 200 ms debounce per device UID (each new event restarts it); after it the watch is
+  re-registered and everything is retried. Loss -> `WAITING_DEVICE`, last interruption device lost; recovery comes
+  from the device-list listener or the 2 s retry.
+- Retries: on every device-list or property event and every 2 s while any route is not running (one-shot timer
+  re-armed after each pass). Every attempt resolves the UID again (`deviceForUID`), so a reused AudioObjectID with
+  another UID is never started. No back-off. A device in debounce is skipped by the retry.
+- Every start re-applies the last accepted values: intensity, mode, hold per route (stored in the route's config),
+  bass management of the bus on every route, the bus test tone on the new `OutputMix`. Counters: `Route::prepare`
+  zeroes the route counters, so the record keeps a base per route id (added up at every swap) and `get_route_stats`
+  reports base + live. A restart = successful start after an interruption.
 
 ## Input roles and discontinuities (M2)
-- `ActiveRoute` keeps a channel location and a planar scratch block per wired role; unwired roles are null
-  pointers in the `roles8` array passed to `Route::push`. The wired mask (L/R plus every non-NONE extra) goes to
-  `Route::prepare` (the engine uses only the role API; the M1 route overloads are gone).
+- `LiveRoute` keeps a channel location and a planar scratch block per wired role; unwired roles are null pointers in
+  the `roles8` array passed to `Route::push`. The wired mask (L/R plus every non-NONE extra) goes to
+  `Route::prepare` (the engine uses only the role API).
 - `SampleTimeTracker::observe` returns whether the cycle starts after a gap. Input: the gap is passed as
-  `seamBefore` of the first chunk; a cycle with `input == nullptr` (or 0 frames) leaves a pending seam for the
-  next push. Output: the gap is passed as `gapBefore` of the first chunk (pending across a cycle without buffers).
+  `seamBefore` of the first chunk; a cycle with `input == nullptr` (or 0 frames) leaves a pending seam for the next
+  push. Output: the gap is passed as `gapBefore` of the first chunk (pending across a cycle without buffers).
 - Known limitation: an invalid time stamp resets the tracker's reference, so a gap right after it is not seen
   (neither counted nor smoothed).
 
 ## Diagnostics and soak log
-- `SfStats`: fill/target, ratio, drift ppm, underruns, overruns, excess discards, HAL overloads per side,
-  rate scalars, internal latency, callback counts, sample-time discontinuities per side (gap > 0.5 frame
-  between expected and actual device sample time; last gap size in frames and time since the first cycle),
-  detected input format and active mode (`SF_FORMAT_NONE` in IDLE; STOPPED_* keeps the route's last values),
-  mode switches, input seam fades, skipped seams, output gap fades. `SfMeters.input_extra_*` = roles 2..7.
-- Soak log (`SoakLogger` in the Kit): CSV in `~/Library/Logs/Sixfold/soak-<UTC timestamp>.csv`, POSIX locale, UTC,
-  one row every 10 s plus an immediate row whenever a sample-time discontinuity, mode-switch, seam-fade,
-  seam-skip or gap-fade counter increases.
-- Reference measurement (manual check of a few minutes, not a soak; virtual 6 ch device -> USB interface,
-  48 kHz, 512-frame buffers): drift +0.2 ppm, ratio 1.000000, internal latency 24 ms (256-frame buffers would give about 12 ms), all counters 0.
+- Stats and meters: see [include/CLAUDE.md](include/CLAUDE.md). Soak log (`SoakLogger` in the Kit): CSV in
+  `~/Library/Logs/Sixfold/soak-<UTC timestamp>Z.csv`, POSIX locale, UTC, one row per enabled route every 10 s plus
+  an immediate row for a route that is new in the log or whose discontinuity, mode-switch, seam-fade, seam-skip,
+  gap-fade, restart or limiter-engagement counter increased. Columns: `input_uid,output_uid` (RFC 4180 quoted),
+  `timestamp,state`, the M1/M2 stats columns, then `restarts,limiter_engagements,limiter_max_reduction_db` (limiter
+  values of the route's output).
+- Reference measurement (manual check of a few minutes, not a soak; virtual 6 ch device -> USB interface, 48 kHz,
+  512-frame buffers): drift +0.2 ppm, ratio 1.000000, internal latency 24 ms (256-frame buffers would give about 12
+  ms), all counters 0.

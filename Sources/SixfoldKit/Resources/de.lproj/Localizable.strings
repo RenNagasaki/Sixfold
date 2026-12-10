@@ -14,7 +14,11 @@
 "menu.output.channelFor" = "Ausgangskanal f\U00FCr %@";
 "menu.device.none" = "Ger\U00E4t w\U00E4hlen";
 "menu.device.missing" = "Ger\U00E4t nicht verbunden";
-"menu.route.toggle" = "Upmix aktiv";
+"menu.route.toggle" = "Route an";
+"menu.route.toggleFor" = "%@ ein- oder ausschalten";
+"route.label" = "%@ -> %@";
+"menu.settings" = "Einstellungen ...";
+"menu.empty" = "Noch keine Routen. F\U00FCge in den Einstellungen eine hinzu.";
 "menu.intensity" = "Intensit\U00E4t";
 "menu.intensity.subtle" = "Dezent";
 "menu.intensity.enveloping" = "Umh\U00FCllend";
@@ -33,6 +37,17 @@
 "status.notRunning" = "Nicht aktiv";
 "status.setting.auto" = "automatisch";
 "status.setting.manual" = "manuell";
+"status.off" = "Aus";
+"status.waitingDevice" = "Wartet auf Ger\U00E4t";
+"status.waitingFormat" = "Wartet auf ein unterst\U00FCtztes Format";
+"status.withReason" = "%1$@ (%2$@)";
+"reason.deviceLost" = "Ger\U00E4t getrennt";
+"reason.formatChanged" = "Abtastrate oder Format ge\U00E4ndert";
+"reason.deviceNotFound" = "Ger\U00E4t nicht gefunden";
+"reason.channelOutOfRange" = "Kan\U00E4le fehlen auf dem Ger\U00E4t";
+"reason.formatUnsupported" = "Format nicht unterst\U00FCtzt";
+"reason.deviceStartFailed" = "Ger\U00E4t konnte nicht gestartet werden";
+"reason.errorCode" = "Fehler %@";
 "inputFormat.none" = "Kein Signal";
 "inputFormat.stereo" = "Stereo";
 "inputFormat.5_1" = "5.1";
@@ -47,6 +62,29 @@
 "menu.soak.toggle" = "Langzeitprotokoll";
 "menu.soak.file" = "Protokolldatei: %@";
 "menu.quit" = "Sixfold beenden";
+
+"settings.title" = "Sixfold-Einstellungen";
+"settings.routes" = "Routen";
+"settings.outputs" = "Ausg\U00E4nge";
+"settings.addRoute" = "Route hinzuf\U00FCgen";
+"settings.add" = "Hinzuf\U00FCgen";
+"settings.cancel" = "Abbrechen";
+"settings.removeRoute" = "Route entfernen";
+"settings.noSelection" = "W\U00E4hle eine Route oder einen Ausgang.";
+"settings.noRoutes" = "Noch keine Routen. F\U00FCge eine Route von einem Eingabeger\U00E4t zu einem Ausgabeger\U00E4t hinzu.";
+"settings.devices" = "Ger\U00E4te";
+"settings.locked.route" = "Schalte die Route aus, um ihre Ger\U00E4te oder Eingangskan\U00E4le zu \U00E4ndern.";
+"settings.locked.output" = "Schalte jede Route auf diesem Ausgang aus, um seine Ausgangskan\U00E4le zu \U00E4ndern.";
+"warning.feedback" = "Diese Route liest und schreibt die Kan\U00E4le %@ desselben Ger\U00E4ts. Gibt das Ger\U00E4t seinen Ausgang auf den Eingang zur\U00FCck (Loopback, BlackHole), entsteht eine laute R\U00FCckkopplung.";
+"settings.testtone.hint" = "Testt\U00F6ne brauchen eine eingeschaltete Route auf diesem Ausgang.";
+"settings.limiter" = "Limiter";
+"settings.bassManagement" = "Bassmanagement";
+"settings.routeOutput" = "Ausgang";
+"settings.routeOutput.channels" = "%@: Kan\U00E4le %@";
+"settings.routeOutput.edit" = "Ausgang bearbeiten ...";
+"settings.levels.route" = "Pegel der Route (vor der Ausgangsmischung)";
+"settings.levels.output" = "Pegel des Ausgangs (nach dem Limiter)";
+"settings.output.routes" = "Routen: %@";
 
 "channel.left" = "links";
 "channel.right" = "rechts";
@@ -80,12 +118,21 @@
 "counter.seamFades" = "Gegl\U00E4ttete Eingangsn\U00E4hte";
 "counter.seamsSkipped" = "\U00DCbersprungene Eingangsn\U00E4hte";
 "counter.gapFades" = "Einblendungen nach Ausgangsl\U00FCcken";
+"counter.restarts" = "Automatische Neustarts";
+"counter.lastInterruption" = "Letzte Unterbrechung";
+"counter.lastError" = "Letzter Startfehler";
+"counter.outputRoutes" = "Routen auf diesem Ausgang";
+"counter.rate" = "Abtastrate";
+"counter.buffer" = "Puffer";
+"counter.limiterEngagements" = "Limiter-Eingriffe";
+"counter.limiterMaxReduction" = "Gr\U00F6\U00DFte Limiter-Absenkung";
+"counter.lookahead" = "Limiter-Vorlauf";
 
 "state.idle" = "Gestoppt";
 "state.priming" = "Puffert";
 "state.running" = "L\U00E4uft";
-"state.deviceLost" = "Ger\U00E4t verloren";
-"state.formatChanged" = "Format ge\U00E4ndert";
+"state.waitingDevice" = "Wartet auf Ger\U00E4t";
+"state.waitingFormat" = "Wartet auf Format";
 
 "format.hertz" = "%@ Hz";
 "format.ms" = "%@ ms";
@@ -97,17 +144,19 @@
 "format.percent" = "%@ %%";
 "format.gaps" = "%@ (zuletzt %@ Frames bei %@ s)";
 "format.seconds" = "%@ s";
+"format.db" = "%@ dB";
+"format.frames" = "%@ Frames";
 "format.unavailable" = "-";
 
 "message.microphoneDenied" = "Der Mikrofonzugriff ist verweigert, daher erh\U00E4lt Sixfold nur Stille. Erlaube Sixfold unter Systemeinstellungen > Datenschutz & Sicherheit > Mikrofon.";
 "message.deviceUnavailable" = "Das gew\U00E4hlte Ger\U00E4t ist nicht verf\U00FCgbar. Verbinde es oder w\U00E4hle ein anderes Ger\U00E4t.";
-"message.routeStopped.deviceLost" = "Upmix gestoppt: Ein Ger\U00E4t wurde getrennt.";
-"message.routeStopped.formatChanged" = "Upmix gestoppt: Abtastrate oder Format eines Ger\U00E4ts hat sich ge\U00E4ndert.";
 "message.soakLogFailed" = "Das Langzeitprotokoll konnte nicht geschrieben werden.";
 "message.outputMap.outOfRange" = "Ausgangskanal %@ f\U00FCr %@ gibt es auf diesem Ger\U00E4t nicht; es hat %@ Ausgangskan\U00E4le.";
 "message.outputMap.duplicate" = "%@ und %@ nutzen beide Ausgangskanal %@. Gib jedem Lautsprecher einen eigenen Kanal.";
 "message.inputMap.outOfRange" = "Eingangskanal %@ f\U00FCr %@ gibt es auf diesem Ger\U00E4t nicht; es hat %@ Eingangskan\U00E4le.";
 "message.inputMap.duplicate" = "%@ und %@ nutzen beide Eingangskanal %@. Gib jeder Rolle einen eigenen Kanal oder stelle sie auf Nicht genutzt.";
+"message.duplicateRoute" = "Eine Route von %1$@ nach %2$@ gibt es bereits.";
+"message.tooManyRoutes" = "%1$@ hat bereits %2$@ Routen, mehr nimmt ein Ausgang nicht auf.";
 
 "error.deviceNotFound" = "Das Ger\U00E4t wurde nicht gefunden oder ist nicht mehr verf\U00FCgbar.";
 "error.channelOutOfRange" = "Die gew\U00E4hlten Kan\U00E4le gibt es auf dem Ger\U00E4t nicht.";
@@ -115,6 +164,10 @@
 "error.deviceStartFailed" = "Das Audioger\U00E4t konnte nicht gestartet werden. Pr\U00FCfe, dass keine andere App es exklusiv nutzt, und versuche es erneut.";
 "error.alreadyRunning" = "Upmix l\U00E4uft bereits.";
 "error.notRunning" = "Upmix l\U00E4uft nicht.";
-"error.invalidArgument" = "Eine Einstellung liegt au\U00DFerhalb des g\U00FCltigen Bereichs, oder Ein- und Ausgabe sind dasselbe Ger\U00E4t.";
+"error.invalidArgument" = "Eine Einstellung liegt au\U00DFerhalb des g\U00FCltigen Bereichs.";
+"error.tooManyRoutes" = "Dieses Ausgabeger\U00E4t hat bereits so viele Routen, wie es aufnimmt.";
+"error.routeNotFound" = "Die Engine kennt diese Route nicht mehr.";
+"error.duplicateRoute" = "Eine Route mit diesem Eingang und Ausgang l\U00E4uft bereits.";
+"error.outputMapConflict" = "Eine andere Route auf diesem Ausgang nutzt eine andere Zuordnung der Ausgangskan\U00E4le.";
 "error.notImplemented" = "Diese Funktion ist in diesem Build nicht verf\U00FCgbar.";
 "error.unknown" = "Die Engine hat einen unerwarteten Fehler gemeldet (Code %@).";

@@ -8,6 +8,11 @@ enum Fixtures {
     static let hdmi = AudioDevice(id: 40, uid: "hdmi", name: "HDMI", inputChannels: 0, outputChannels: 8, nominalRate: 48000)
     static let all = [builtin, hdmi, loopback, usb]
 
+    static let loopbackToUsb = RouteKey(inputUID: "loopback", outputUID: "usb")
+    static let loopbackToHdmi = RouteKey(inputUID: "loopback", outputUID: "hdmi")
+    static let usbToHdmi = RouteKey(inputUID: "usb", outputUID: "hdmi")
+    static let usbToUsb = RouteKey(inputUID: "usb", outputUID: "usb")
+
     static func inputDevice(uid: String, channels: Int, id: UInt32 = 50) -> AudioDevice {
         AudioDevice(id: id, uid: uid, name: uid, inputChannels: channels, outputChannels: 0, nominalRate: 48000)
     }
@@ -48,97 +53,135 @@ final class FakeCatalog: AudioDeviceCatalog {
     }
 }
 
-/// Implements the C API semantics table of the M1 plan.
+/// Implements the route contract of `sixfold_engine.h` (validation, duplicate key, 8 per output, map conflict,
+/// unknown ids and outputs) without devices; new routes report PRIMING until a test sets their stats.
 @MainActor
 final class FakeEngine: RouteEngine {
-    private(set) var state: RouteState = .idle
-    private(set) var startCalls: [RouteConfig] = []
-    private(set) var stopCalls = 0
-    private(set) var intensity: Float = 0.5
-    private(set) var smallSpeakers: SpeakerMask = []
-    private(set) var crossoverHz: Float = 80
-    private(set) var lfeGainDb: Float = 0
-    private(set) var testTone: OutputChannel?
-    private(set) var mode: RouteMode = .auto
-    private(set) var detectHold: Float = 10
-    private(set) var modeCalls: [RouteMode] = []
-    private(set) var detectHoldCalls: [Float] = []
-    var startError: EngineError?
-    var routeStats = RouteStats()
-    var routeMeters = RouteMeters()
-
-    func start(_ config: RouteConfig) throws(EngineError) {
-        startCalls.append(config)
-        if state.isActive {
-            throw .alreadyRunning
-        }
-        state = .idle
-        guard (0...1).contains(config.intensity), (40...200).contains(config.crossoverHz),
-              (-20...10).contains(config.lfeGainDb), (0...20).contains(config.safetyMs),
-              (5...60).contains(config.detectHoldSec), config.inputDevice != config.outputDevice
-        else {
-            throw .invalidArgument
-        }
-        if let startError {
-            throw startError
-        }
-        state = .priming
-        intensity = config.intensity
-        smallSpeakers = config.smallSpeakers
-        crossoverHz = config.crossoverHz
-        lfeGainDb = config.lfeGainDb
-        mode = config.mode
-        detectHold = config.detectHoldSec
-        testTone = nil
+    struct Added: Equatable {
+        var config: RouteConfig
+        var inputUID: String
+        var outputUID: String
     }
 
-    func stop() throws(EngineError) {
-        stopCalls += 1
-        guard state != .idle else { throw .notRunning }
-        state = .idle
-        testTone = nil
+    struct Bass: Equatable {
+        var smallSpeakers: SpeakerMask
+        var crossoverHz: Float
+        var lfeGainDb: Float
     }
 
-    func setIntensity(_ intensity: Float) throws(EngineError) {
+    private(set) var addCalls: [Added] = []
+    private(set) var removeCalls: [RouteID] = []
+    private(set) var routes: [RouteID: Added] = [:]
+    private(set) var setterCalls: [String] = []
+    private(set) var statsReads: [RouteID] = []
+    private(set) var outputStatsReads: [String] = []
+    private(set) var bass: [String: Bass] = [:]
+    private(set) var testTones: [String: OutputChannel] = [:]
+    var addError: EngineError?
+    var stats: [RouteID: RouteStats] = [:]
+    var outputStatsByUID: [String: OutputStats] = [:]
+    var meters: [RouteID: RouteMeters] = [:]
+    var outputMetersByUID: [String: OutputMeters] = [:]
+    private var nextID: UInt32 = 1
+
+    func addRoute(_ config: RouteConfig, inputUID: String, outputUID: String) throws(EngineError) -> RouteID {
+        let added = Added(config: config, inputUID: inputUID, outputUID: outputUID)
+        addCalls.append(added)
+        guard !inputUID.isEmpty, !outputUID.isEmpty, (0...1).contains(config.intensity),
+              (40...200).contains(config.crossoverHz), (-20...10).contains(config.lfeGainDb),
+              (0...20).contains(config.safetyMs), (5...60).contains(config.detectHoldSec)
+        else { throw .invalidArgument }
+        let onOutput = routes.values.filter { $0.outputUID == outputUID }
+        if onOutput.contains(where: { $0.inputUID == inputUID }) { throw .duplicateRoute }
+        if onOutput.count >= 8 { throw .tooManyRoutes }
+        if let other = onOutput.first, other.config.outputMap != config.outputMap { throw .outputMapConflict }
+        if let addError { throw addError }
+        let id = RouteID(rawValue: nextID)
+        nextID += 1
+        routes[id] = added
+        if onOutput.isEmpty {
+            bass[outputUID] = Bass(smallSpeakers: config.smallSpeakers, crossoverHz: config.crossoverHz, lfeGainDb: config.lfeGainDb)
+            testTones[outputUID] = nil
+        }
+        return id
+    }
+
+    func removeRoute(_ route: RouteID) throws(EngineError) {
+        removeCalls.append(route)
+        guard let removed = routes.removeValue(forKey: route) else { throw .routeNotFound }
+        if !routes.values.contains(where: { $0.outputUID == removed.outputUID }) {
+            bass[removed.outputUID] = nil
+            testTones[removed.outputUID] = nil
+        }
+    }
+
+    func setIntensity(_ intensity: Float, for route: RouteID) throws(EngineError) {
+        setterCalls.append("intensity \(route) \(intensity)")
+        guard routes[route] != nil else { throw .routeNotFound }
         guard (0...1).contains(intensity) else { throw .invalidArgument }
-        self.intensity = intensity
     }
 
-    func setBassManagement(smallSpeakers: SpeakerMask, crossoverHz: Float, lfeGainDb: Float) throws(EngineError) {
-        guard (40...200).contains(crossoverHz), (-20...10).contains(lfeGainDb) else { throw .invalidArgument }
-        self.smallSpeakers = smallSpeakers
-        self.crossoverHz = crossoverHz
-        self.lfeGainDb = lfeGainDb
+    func setMode(_ mode: RouteMode, for route: RouteID) throws(EngineError) {
+        setterCalls.append("mode \(route) \(mode)")
+        guard routes[route] != nil else { throw .routeNotFound }
     }
 
-    func setTestTone(_ channel: OutputChannel?) throws(EngineError) {
-        testTone = channel
-    }
-
-    func setMode(_ mode: RouteMode) throws(EngineError) {
-        modeCalls.append(mode)
-        self.mode = mode
-    }
-
-    func setDetectHold(_ seconds: Float) throws(EngineError) {
-        detectHoldCalls.append(seconds)
+    func setDetectHold(_ seconds: Float, for route: RouteID) throws(EngineError) {
+        setterCalls.append("hold \(route) \(seconds)")
+        guard routes[route] != nil else { throw .routeNotFound }
         guard (5...60).contains(seconds) else { throw .invalidArgument }
-        detectHold = seconds
     }
 
-    func stats() throws(EngineError) -> RouteStats {
-        guard state != .idle else { return RouteStats() }
-        var stats = routeStats
+    func setBassManagement(outputUID: String, smallSpeakers: SpeakerMask, crossoverHz: Float, lfeGainDb: Float) throws(EngineError) {
+        setterCalls.append("bass \(outputUID) \(smallSpeakers.rawValue) \(crossoverHz) \(lfeGainDb)")
+        guard routes.values.contains(where: { $0.outputUID == outputUID }) else { throw .routeNotFound }
+        guard (40...200).contains(crossoverHz), (-20...10).contains(lfeGainDb) else { throw .invalidArgument }
+        bass[outputUID] = Bass(smallSpeakers: smallSpeakers, crossoverHz: crossoverHz, lfeGainDb: lfeGainDb)
+    }
+
+    func setTestTone(outputUID: String, _ channel: OutputChannel?) throws(EngineError) {
+        setterCalls.append("tone \(outputUID) \(channel.map { String($0.rawValue) } ?? "off")")
+        guard routes.values.contains(where: { $0.outputUID == outputUID }) else { throw .routeNotFound }
+        testTones[outputUID] = channel
+    }
+
+    func routeStats(_ route: RouteID) throws(EngineError) -> RouteStats {
+        statsReads.append(route)
+        guard routes[route] != nil else { throw .routeNotFound }
+        if let stats = stats[route] {
+            return stats
+        }
+        var priming = RouteStats()
+        priming.state = .priming
+        return priming
+    }
+
+    func routeMeters(_ route: RouteID) throws(EngineError) -> RouteMeters {
+        guard routes[route] != nil else { throw .routeNotFound }
+        return meters[route] ?? RouteMeters()
+    }
+
+    func outputStats(outputUID: String) throws(EngineError) -> OutputStats {
+        outputStatsReads.append(outputUID)
+        guard routes.values.contains(where: { $0.outputUID == outputUID }) else { throw .routeNotFound }
+        return outputStatsByUID[outputUID] ?? OutputStats()
+    }
+
+    func outputMeters(outputUID: String) throws(EngineError) -> OutputMeters {
+        guard routes.values.contains(where: { $0.outputUID == outputUID }) else { throw .routeNotFound }
+        return outputMetersByUID[outputUID] ?? OutputMeters()
+    }
+
+    func id(of key: RouteKey) -> RouteID? {
+        routes.first { $0.value.inputUID == key.inputUID && $0.value.outputUID == key.outputUID }?.key
+    }
+
+    func setState(_ state: RouteState, for key: RouteKey, change: (inout RouteStats) -> Void = { _ in }) {
+        guard let id = id(of: key) else { return }
+        var stats = stats[id] ?? RouteStats()
         stats.state = state
-        return stats
-    }
-
-    func meters() throws(EngineError) -> RouteMeters {
-        state == .idle ? RouteMeters() : routeMeters
-    }
-
-    func simulate(_ state: RouteState) {
-        self.state = state
+        change(&stats)
+        self.stats[id] = stats
     }
 }
 
@@ -232,34 +275,46 @@ final class Harness {
     let statsScheduler = FakeScheduler()
     let clock = FakeClock(Fixtures.utc("2026-12-09T10:00:00Z"))
     let activity = FakeActivity()
-    let store: UserDefaultsRouteSettingsStore
     let soakLogger: CsvSoakLogger
+    private(set) lazy var controller = makeController()
 
     init() {
-        store = UserDefaultsRouteSettingsStore(defaults: environment.defaults)
         soakLogger = CsvSoakLogger(directory: environment.directory, clock: clock)
     }
 
-    func makeModel(l10n: L10n = Fixtures.english) -> MenuViewModel {
-        MenuViewModel(
-            catalog: catalog,
+    /// A new controller over the same defaults, as after an app restart.
+    func makeController() -> RoutesController {
+        RoutesController(
             engine: engine,
+            catalog: catalog,
             permission: permission,
-            settings: store,
+            store: UserDefaultsSettingsStore(defaults: environment.defaults),
             soakLogger: soakLogger,
-            meterScheduler: meterScheduler,
             statsScheduler: statsScheduler,
+            meterScheduler: meterScheduler,
             clock: clock,
-            activity: activity,
-            l10n: l10n
+            activity: activity
         )
     }
 
-    func makeSelectedModel() -> MenuViewModel {
-        let model = makeModel()
-        model.selectInput(uid: Fixtures.loopback.uid)
-        model.selectOutput(uid: Fixtures.usb.uid)
-        return model
+    func makeMenu(l10n: L10n = Fixtures.english) -> MenuModel {
+        MenuModel(controller: controller, l10n: l10n)
+    }
+
+    func makeWindow(l10n: L10n = Fixtures.english) -> SettingsWindowModel {
+        SettingsWindowModel(controller: controller, l10n: l10n)
+    }
+
+    func addRoutes(_ keys: RouteKey...) {
+        for key in keys {
+            controller.addRoute(inputUID: key.inputUID, outputUID: key.outputUID)
+        }
+    }
+
+    func enable(_ keys: RouteKey...) async {
+        for key in keys {
+            await controller.enable(key)
+        }
     }
 
     func tick(seconds: Int) {

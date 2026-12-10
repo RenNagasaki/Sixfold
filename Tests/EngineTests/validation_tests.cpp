@@ -9,6 +9,7 @@
 #include <cstring>
 #include <limits>
 #include <optional>
+#include <string>
 
 using sixfold::engine::DeviceDescription;
 using sixfold::engine::float32Stream;
@@ -18,6 +19,7 @@ using sixfold::engine::validateDetectHold;
 using sixfold::engine::validateIntensity;
 using sixfold::engine::validateMode;
 using sixfold::engine::validateRoute;
+using sixfold::engine::validateRouteConfig;
 using sixfold::engine::validateSafetyMs;
 using sixfold::engine::validateTestTone;
 using sixfold::engine::test::makeDevice;
@@ -37,16 +39,14 @@ StreamDescription int16Stream(std::uint32_t channels) {
 
 struct Fixture {
     SfRouteConfig config{};
-    std::optional<DeviceDescription> input = makeDevice(1, {float32Stream(2, true)}, {});
-    std::optional<DeviceDescription> output = makeDevice(2, {}, {float32Stream(8, true)});
+    std::optional<DeviceDescription> input = makeDevice(1, {float32Stream(2, true)}, {}, 48000.0, "in");
+    std::optional<DeviceDescription> output = makeDevice(2, {}, {float32Stream(8, true)}, 48000.0, "out");
+    std::string inputUid = "in";
+    std::string outputUid = "out";
 
-    Fixture() {
-        sf_route_config_default(&config);
-        config.input_device = 1;
-        config.output_device = 2;
-    }
+    Fixture() { sf_route_config_default(&config); }
 
-    int32_t validate() const { return validateRoute(&config, input, output); }
+    int32_t validate() const { return validateRoute(&config, inputUid, outputUid, input, output); }
 };
 
 }
@@ -58,7 +58,8 @@ TEST_CASE("a valid route passes") {
 
 TEST_CASE("a NULL config is an invalid argument") {
     Fixture f;
-    CHECK(validateRoute(nullptr, f.input, f.output) == SF_ERR_INVALID_ARGUMENT);
+    CHECK(validateRoute(nullptr, f.inputUid, f.outputUid, f.input, f.output) == SF_ERR_INVALID_ARGUMENT);
+    CHECK(validateRouteConfig(nullptr) == SF_ERR_INVALID_ARGUMENT);
 }
 
 TEST_CASE("intensity range 0..1") {
@@ -116,15 +117,32 @@ TEST_CASE("test tone channel -1..5") {
     CHECK(validateTestTone(6) == SF_ERR_INVALID_ARGUMENT);
 }
 
-TEST_CASE("the same device for input and output is an invalid argument") {
+TEST_CASE("the same device for input and output is accepted") {
     Fixture f;
-    f.config.output_device = 1;
-    f.output = makeDevice(1, {float32Stream(2, true)}, {float32Stream(8, true)});
+    f.output = makeDevice(1, {float32Stream(2, true)}, {float32Stream(8, true)}, 48000.0, "duplex");
     f.input = f.output;
-    CHECK(f.validate() == SF_ERR_INVALID_ARGUMENT);
+    f.inputUid = "duplex";
+    f.outputUid = "duplex";
+    CHECK(f.validate() == SF_OK);
 }
 
-TEST_CASE("a missing, dead or mismatching device is not found") {
+TEST_CASE("validateRouteConfig needs no device: ranges and duplicates are invalid arguments") {
+    SfRouteConfig config;
+    sf_route_config_default(&config);
+    config.input_left = 99;
+    config.output_map[5] = 99;
+    CHECK(validateRouteConfig(&config) == SF_OK);
+    config.output_map[4] = 99;
+    CHECK(validateRouteConfig(&config) == SF_ERR_INVALID_ARGUMENT);
+    config.output_map[4] = 4;
+    config.input_extra[0] = 99;
+    CHECK(validateRouteConfig(&config) == SF_ERR_INVALID_ARGUMENT);
+    config.input_extra[0] = SF_CHANNEL_NONE;
+    config.detect_hold_sec = 61.0f;
+    CHECK(validateRouteConfig(&config) == SF_ERR_INVALID_ARGUMENT);
+}
+
+TEST_CASE("a missing, dead or other-UID device is not found") {
     Fixture f;
     f.input.reset();
     CHECK(f.validate() == SF_ERR_DEVICE_NOT_FOUND);
@@ -134,7 +152,7 @@ TEST_CASE("a missing, dead or mismatching device is not found") {
     CHECK(dead.validate() == SF_ERR_DEVICE_NOT_FOUND);
 
     Fixture mismatch;
-    mismatch.output->id = 3;
+    mismatch.output->uid = "other";
     CHECK(mismatch.validate() == SF_ERR_DEVICE_NOT_FOUND);
 }
 
@@ -257,22 +275,6 @@ TEST_CASE("the nominal rate ratio must stay within 0.25..4.0 after +-2000 ppm co
     CHECK(withRates(std::numeric_limits<double>::infinity(), 48000.0) == SF_ERR_FORMAT_UNSUPPORTED);
 }
 
-TEST_CASE("precedence: a parameter range error wins over the same device") {
-    Fixture f;
-    f.config.intensity = 2.0f;
-    f.config.output_device = 1;
-    f.output.reset();
-    CHECK(f.validate() == SF_ERR_INVALID_ARGUMENT);
-}
-
-TEST_CASE("precedence: the same device wins over a missing device") {
-    Fixture f;
-    f.config.output_device = 1;
-    f.input.reset();
-    f.output.reset();
-    CHECK(f.validate() == SF_ERR_INVALID_ARGUMENT);
-}
-
 TEST_CASE("precedence: a missing device wins over a channel out of range") {
     Fixture f;
     f.config.input_left = 9;
@@ -280,10 +282,22 @@ TEST_CASE("precedence: a missing device wins over a channel out of range") {
     CHECK(f.validate() == SF_ERR_DEVICE_NOT_FOUND);
 }
 
-TEST_CASE("precedence: a channel out of range wins over a duplicate map entry") {
+TEST_CASE("precedence: a duplicate map entry wins over a channel out of range and a missing device") {
     Fixture f;
     f.config.output_map[0] = 1;
     f.config.output_map[5] = 8;
+    CHECK(f.validate() == SF_ERR_INVALID_ARGUMENT);
+    f.output.reset();
+    CHECK(f.validate() == SF_ERR_INVALID_ARGUMENT);
+}
+
+TEST_CASE("precedence: an input range error wins over an output range error") {
+    Fixture f;
+    f.config.input_left = 2;
+    f.config.output_map[5] = 8;
+    CHECK(f.validate() == SF_ERR_CHANNEL_OUT_OF_RANGE);
+    f.config.input_left = 0;
+    f.input->inputStreams = {int16Stream(2)};
     CHECK(f.validate() == SF_ERR_CHANNEL_OUT_OF_RANGE);
 }
 
@@ -440,12 +454,13 @@ TEST_CASE("precedence: a missing device wins over an extra role out of range") {
     CHECK(f.validate() == SF_ERR_DEVICE_NOT_FOUND);
 }
 
-TEST_CASE("precedence: an extra role out of range wins over duplicates and an unsupported format") {
+TEST_CASE("precedence: duplicates win over an extra role out of range, which wins over an unsupported format") {
     Fixture f;
     f.input->inputStreams = {int16Stream(4)};
     f.config.input_extra[0] = 0;
     f.config.input_extra[1] = 4;
-    f.config.output_map[0] = 1;
+    CHECK(f.validate() == SF_ERR_INVALID_ARGUMENT);
+    f.config.input_extra[0] = SF_CHANNEL_NONE;
     CHECK(f.validate() == SF_ERR_CHANNEL_OUT_OF_RANGE);
 }
 

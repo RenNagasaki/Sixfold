@@ -1,14 +1,18 @@
 #include "doctest/doctest.h"
 
 #include "fake_backend.hpp"
+#include "manual_timer.hpp"
 
 #include <dispatch/dispatch.h>
 
 #include <atomic>
+#include <optional>
+#include <string>
 #include <thread>
 #include <vector>
 
 using sixfold::engine::BufferFrameSizeRange;
+using sixfold::engine::DeviceId;
 using sixfold::engine::float32Stream;
 using sixfold::engine::IOCycle;
 using sixfold::engine::IOProcHandle;
@@ -18,6 +22,7 @@ using sixfold::engine::test::Call;
 using sixfold::engine::test::CallKind;
 using sixfold::engine::test::FakeBackend;
 using sixfold::engine::test::makeDevice;
+using sixfold::engine::test::ManualControlTimer;
 
 namespace {
 
@@ -237,4 +242,106 @@ TEST_CASE("fake held events are delivered on release even after removeListener")
     CHECK(backend.releaseHeldEvents() == 1);
     drain(q.queue);
     CHECK(log.kinds == std::vector<PropertyKind>{PropertyKind::StreamFormat});
+}
+
+TEST_CASE("fake resolves UIDs, also after the UID returns under a new id") {
+    FakeBackend backend;
+    backend.setDevice(makeDevice(1, {float32Stream(2, true)}, {}, 48000.0, "usb"));
+    backend.setDevice(makeDevice(2, {}, {float32Stream(2, true)}));
+    CHECK(backend.deviceForUID("usb") == std::optional<DeviceId>(1));
+    CHECK(backend.deviceForUID("uid-2") == std::optional<DeviceId>(2));
+    CHECK_FALSE(backend.deviceForUID("absent").has_value());
+    CHECK(backend.describe(1)->uid == "usb");
+
+    backend.removeDevice(1);
+    CHECK_FALSE(backend.deviceForUID("usb").has_value());
+    backend.setDevice(makeDevice(9, {float32Stream(2, true)}, {}, 48000.0, "usb"));
+    CHECK(backend.deviceForUID("usb") == std::optional<DeviceId>(9));
+}
+
+TEST_CASE("fake fires a device-list event when a device is added or removed, not when it is replaced") {
+    Queue q;
+    FakeBackend backend;
+    EventLog log;
+    auto token = backend.addDeviceListListener(q.queue, &recordEvent, &log);
+    REQUIRE(token.has_value());
+    CHECK(backend.listenerCount() == 0);
+    CHECK(backend.deviceListListenerCount() == 1);
+
+    backend.setDevice(makeDevice(1, {float32Stream(2, true)}, {}));
+    backend.setDevice(makeDevice(1, {float32Stream(4, true)}, {}));
+    backend.removeDevice(1);
+    backend.removeDevice(1);
+    CHECK(backend.fire(0, PropertyKind::DeviceList) == 0);
+    drain(q.queue);
+    CHECK(log.kinds == std::vector<PropertyKind>{PropertyKind::DeviceList, PropertyKind::DeviceList});
+
+    backend.removeListener(*token);
+    CHECK(backend.deviceListListenerCount() == 0);
+}
+
+namespace {
+
+void silentCycle(void*, const IOCycle&) {}
+
+}
+
+TEST_CASE("fake records the dispatch queue each call ran on and filters IOProcs by callback") {
+    Queue q;
+    FakeBackend backend;
+    backend.setDevice(makeDevice(1, {float32Stream(2, true)}, {float32Stream(2, true)}));
+    CycleLog log;
+    auto first = backend.createIOProc(1, &recordCycle, &log);
+    struct Job {
+        FakeBackend* backend;
+        CycleLog* log;
+        std::optional<IOProcHandle> handle;
+    } job{&backend, &log, std::nullopt};
+    dispatch_sync_f(q.queue, &job, [](void* raw) {
+        Job& j = *static_cast<Job*>(raw);
+        j.handle = j.backend->createIOProc(1, &silentCycle, j.log);
+    });
+    REQUIRE(first.has_value());
+    REQUIRE(job.handle.has_value());
+
+    const std::vector<Call> calls = backend.calls();
+    REQUIRE(calls.size() == 2);
+    CHECK(calls[0].queue != "sixfold.test.listeners");
+    CHECK(calls[1].queue == "sixfold.test.listeners");
+    CHECK(backend.ioProcs(1, &recordCycle) == std::vector<IOProcHandle>{*first});
+    CHECK(backend.ioProcs(1, &recordCycle, false) == std::vector<IOProcHandle>{*job.handle});
+}
+
+TEST_CASE("manual control timer runs due callbacks in time order on the queue, cancelled ones never") {
+    Queue q;
+    ManualControlTimer timer;
+    timer.attach(q.queue);
+    struct Job {
+        ManualControlTimer* timer;
+        std::vector<int> order;
+        std::vector<std::string> queues;
+    } job{&timer, {}, {}};
+    dispatch_sync_f(q.queue, &job, [](void* raw) {
+        Job& j = *static_cast<Job*>(raw);
+        j.timer->schedule(2.0, [&j] {
+            j.order.push_back(2);
+            j.queues.push_back(sixfold::engine::test::currentQueueLabel());
+        });
+        j.timer->schedule(0.2, [&j] {
+            j.order.push_back(1);
+            j.timer->schedule(0.2, [&j] { j.order.push_back(3); });
+        });
+        const auto cancelled = j.timer->schedule(0.1, [&j] { j.order.push_back(99); });
+        j.timer->cancel(cancelled);
+    });
+    timer.advance(0.19);
+    CHECK(job.order.empty());
+    timer.advance(0.01);
+    CHECK(job.order == std::vector<int>{1});
+    timer.advance(0.2);
+    CHECK(job.order == std::vector<int>{1, 3});
+    timer.advance(1.6);
+    CHECK(job.order == std::vector<int>{1, 3, 2});
+    CHECK(job.queues == std::vector<std::string>{"sixfold.test.listeners"});
+    CHECK(timer.pending() == 0);
 }

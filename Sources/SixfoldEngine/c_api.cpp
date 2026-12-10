@@ -7,16 +7,40 @@
 
 namespace sixfold::engine {
 
-SixfoldEngine* createWithBackend(std::unique_ptr<DeviceBackend> backend) {
+SixfoldEngine* createWithBackend(std::unique_ptr<DeviceBackend> backend, std::unique_ptr<ControlTimer> timer) {
     if (!backend) {
         return nullptr;
     }
-    return new (std::nothrow) SixfoldEngine(std::move(backend));
+    if (!timer) {
+        timer = makeDispatchControlTimer();
+        if (!timer) {
+            return nullptr;
+        }
+    }
+    try {
+        return new SixfoldEngine(std::move(backend), std::move(timer));
+    } catch (const std::bad_alloc&) {
+        return nullptr;
+    }
 }
 
 void drainEvents(SixfoldEngine* engine) {
     if (engine != nullptr) {
         engine->engine.drainEvents();
+    }
+}
+
+std::size_t listenerContextCount(SixfoldEngine* engine) {
+    return engine == nullptr ? 0 : engine->engine.listenerContexts();
+}
+
+IOProcCallback outputCycleCallback() {
+    return Engine::outputCycleCallback();
+}
+
+void setOutputCycleHook(SixfoldEngine* engine, void (*hook)(void*), void* ctx) {
+    if (engine != nullptr) {
+        engine->engine.setOutputCycleHook(hook, ctx);
     }
 }
 
@@ -48,64 +72,70 @@ void sf_route_config_default(SfRouteConfig* config) {
 
 SixfoldEngine* sf_engine_create(void) {
     std::unique_ptr<sixfold::engine::DeviceBackend> backend(new (std::nothrow) sixfold::engine::CoreAudioBackend());
-    return sixfold::engine::createWithBackend(std::move(backend));
+    return sixfold::engine::createWithBackend(std::move(backend), sixfold::engine::makeDispatchControlTimer());
 }
 
 void sf_engine_destroy(SixfoldEngine* engine) {
     delete engine;
 }
 
-int32_t sf_engine_start(SixfoldEngine* engine, const SfRouteConfig* config) {
-    if (engine == nullptr || config == nullptr) {
-        return SF_ERR_INVALID_ARGUMENT;
-    }
-    try {
-        return engine->engine.start(*config);
-    } catch (const std::bad_alloc&) {
-        return SF_ERR_DEVICE_START_FAILED;
-    }
+int32_t sf_engine_add_route(SixfoldEngine* engine, const SfRouteConfig* config, const char* input_uid,
+                            const char* output_uid, SfRouteId* route) {
+    return engine == nullptr ? SF_ERR_INVALID_ARGUMENT : engine->engine.addRoute(config, input_uid, output_uid, route);
 }
 
-int32_t sf_engine_stop(SixfoldEngine* engine) {
-    return engine == nullptr ? SF_ERR_INVALID_ARGUMENT : engine->engine.stop();
+int32_t sf_engine_remove_route(SixfoldEngine* engine, SfRouteId route) {
+    return engine == nullptr ? SF_ERR_INVALID_ARGUMENT : engine->engine.removeRoute(route);
 }
 
-int32_t sf_engine_set_intensity(SixfoldEngine* engine, float intensity) {
-    return engine == nullptr ? SF_ERR_INVALID_ARGUMENT : engine->engine.setIntensity(intensity);
+int32_t sf_engine_set_route_intensity(SixfoldEngine* engine, SfRouteId route, float intensity) {
+    return engine == nullptr ? SF_ERR_INVALID_ARGUMENT : engine->engine.setRouteIntensity(route, intensity);
 }
 
-int32_t sf_engine_set_bass_management(SixfoldEngine* engine, uint32_t small_mask, float crossover_hz,
-                                      float lfe_gain_db) {
+int32_t sf_engine_set_route_mode(SixfoldEngine* engine, SfRouteId route, int32_t mode) {
+    return engine == nullptr ? SF_ERR_INVALID_ARGUMENT : engine->engine.setRouteMode(route, mode);
+}
+
+int32_t sf_engine_set_route_detect_hold(SixfoldEngine* engine, SfRouteId route, float seconds) {
+    return engine == nullptr ? SF_ERR_INVALID_ARGUMENT : engine->engine.setRouteDetectHold(route, seconds);
+}
+
+int32_t sf_engine_set_output_bass_management(SixfoldEngine* engine, const char* output_uid, uint32_t small_mask,
+                                             float crossover_hz, float lfe_gain_db) {
     return engine == nullptr ? SF_ERR_INVALID_ARGUMENT
-                             : engine->engine.setBassManagement(small_mask, crossover_hz, lfe_gain_db);
+                             : engine->engine.setOutputBassManagement(output_uid, small_mask, crossover_hz, lfe_gain_db);
 }
 
-int32_t sf_engine_set_test_tone(SixfoldEngine* engine, int32_t channel) {
-    return engine == nullptr ? SF_ERR_INVALID_ARGUMENT : engine->engine.setTestTone(channel);
+int32_t sf_engine_set_output_test_tone(SixfoldEngine* engine, const char* output_uid, int32_t channel) {
+    return engine == nullptr ? SF_ERR_INVALID_ARGUMENT : engine->engine.setOutputTestTone(output_uid, channel);
 }
 
-int32_t sf_engine_set_mode(SixfoldEngine* engine, int32_t mode) {
-    return engine == nullptr ? SF_ERR_INVALID_ARGUMENT : engine->engine.setMode(mode);
-}
-
-int32_t sf_engine_set_detect_hold(SixfoldEngine* engine, float seconds) {
-    return engine == nullptr ? SF_ERR_INVALID_ARGUMENT : engine->engine.setDetectHold(seconds);
-}
-
-int32_t sf_engine_get_stats(SixfoldEngine* engine, SfStats* stats) {
+int32_t sf_engine_get_route_stats(SixfoldEngine* engine, SfRouteId route, SfStats* stats) {
     if (engine == nullptr || stats == nullptr) {
         return SF_ERR_INVALID_ARGUMENT;
     }
-    engine->engine.getStats(*stats);
-    return SF_OK;
+    return engine->engine.getRouteStats(route, *stats);
 }
 
-int32_t sf_engine_get_meters(SixfoldEngine* engine, SfMeters* meters) {
+int32_t sf_engine_get_route_meters(SixfoldEngine* engine, SfRouteId route, SfMeters* meters) {
     if (engine == nullptr || meters == nullptr) {
         return SF_ERR_INVALID_ARGUMENT;
     }
-    engine->engine.getMeters(*meters);
-    return SF_OK;
+    return engine->engine.getRouteMeters(route, *meters);
+}
+
+int32_t sf_engine_get_output_stats(SixfoldEngine* engine, const char* output_uid, SfOutputStats* stats) {
+    if (engine == nullptr || stats == nullptr) {
+        return SF_ERR_INVALID_ARGUMENT;
+    }
+    return engine->engine.getOutputStats(output_uid, *stats);
+}
+
+int32_t sf_engine_get_output_meters(SixfoldEngine* engine, const char* output_uid, SfOutputMeters* meters) {
+    if (engine == nullptr || meters == nullptr) {
+        return SF_ERR_INVALID_ARGUMENT;
+    }
+    return engine->engine.getOutputMeters(output_uid, *meters);
 }
 
 }

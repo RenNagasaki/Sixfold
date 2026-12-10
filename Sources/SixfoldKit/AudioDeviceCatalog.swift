@@ -30,8 +30,10 @@ public protocol AudioDeviceCatalog: AnyObject {
 public final class CoreAudioDeviceCatalog: AudioDeviceCatalog {
     public private(set) var devices: [AudioDevice] = []
     private var continuations: [UUID: AsyncStream<[AudioDevice]>.Continuation] = [:]
-    // Read again in deinit to remove the listener; written only on the main actor.
+    private var reloadPending = false
+    // Read again in deinit to remove the listeners; written only on the main actor.
     nonisolated(unsafe) private var listener: AudioObjectPropertyListenerBlock?
+    nonisolated(unsafe) private var watchedDevices: [AudioObjectID: AudioObjectPropertyListenerBlock] = [:]
 
     nonisolated private static var devicesAddress: AudioObjectPropertyAddress {
         AudioObjectPropertyAddress(
@@ -41,11 +43,21 @@ public final class CoreAudioDeviceCatalog: AudioDeviceCatalog {
         )
     }
 
+    // A virtual device (Loopback) is often renamed or given channels after it appears in the list.
+    nonisolated private static var deviceAddresses: [AudioObjectPropertyAddress] {
+        [
+            (kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal),
+            (kAudioDevicePropertyStreamConfiguration, kAudioObjectPropertyScopeInput),
+            (kAudioDevicePropertyStreamConfiguration, kAudioObjectPropertyScopeOutput),
+            (kAudioDevicePropertyStreams, kAudioObjectPropertyScopeGlobal),
+            (kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal),
+        ].map { AudioObjectPropertyAddress(mSelector: $0.0, mScope: $0.1, mElement: kAudioObjectPropertyElementMain) }
+    }
+
     public init() {
-        devices = Self.readDevices()
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             MainActor.assumeIsolated {
-                self?.reload()
+                self?.scheduleReload()
             }
         }
         var address = Self.devicesAddress
@@ -53,12 +65,16 @@ public final class CoreAudioDeviceCatalog: AudioDeviceCatalog {
         if status == noErr {
             listener = block
         }
+        reload()
     }
 
     deinit {
         if let listener {
             var address = Self.devicesAddress
             AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, .main, listener)
+        }
+        for (id, block) in watchedDevices {
+            Self.unwatch(id, block)
         }
     }
 
@@ -74,22 +90,63 @@ public final class CoreAudioDeviceCatalog: AudioDeviceCatalog {
         return stream
     }
 
+    /// A burst of property changes (a new device configuring itself) gives one reload.
+    private func scheduleReload() {
+        guard !reloadPending else { return }
+        reloadPending = true
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.reloadPending = false
+                self.reload()
+            }
+        }
+    }
+
     private func reload() {
-        devices = Self.readDevices()
+        let ids = Self.readDeviceIDs()
+        watch(ids)
+        let list = ids.compactMap(Self.readDevice).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        guard list != devices else { return }
+        devices = list
         for continuation in continuations.values {
             continuation.yield(devices)
         }
     }
 
-    private static func readDevices() -> [AudioDevice] {
+    private func watch(_ ids: [AudioObjectID]) {
+        let current = Set(ids)
+        for (id, block) in watchedDevices where !current.contains(id) {
+            Self.unwatch(id, block)
+            watchedDevices[id] = nil
+        }
+        for id in ids where watchedDevices[id] == nil {
+            let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                MainActor.assumeIsolated {
+                    self?.scheduleReload()
+                }
+            }
+            for var address in Self.deviceAddresses {
+                AudioObjectAddPropertyListenerBlock(id, &address, .main, block)
+            }
+            watchedDevices[id] = block
+        }
+    }
+
+    nonisolated private static func unwatch(_ id: AudioObjectID, _ block: @escaping AudioObjectPropertyListenerBlock) {
+        for var address in deviceAddresses {
+            AudioObjectRemovePropertyListenerBlock(id, &address, .main, block)
+        }
+    }
+
+    private static func readDeviceIDs() -> [AudioObjectID] {
         var address = devicesAddress
         let system = AudioObjectID(kAudioObjectSystemObject)
         var size: UInt32 = 0
         guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr, size > 0 else { return [] }
         var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.stride)
         guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &ids) == noErr else { return [] }
-        ids = Array(ids.prefix(Int(size) / MemoryLayout<AudioObjectID>.stride))
-        return ids.compactMap(readDevice).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        return Array(ids.prefix(Int(size) / MemoryLayout<AudioObjectID>.stride))
     }
 
     private static func readDevice(_ id: AudioObjectID) -> AudioDevice? {

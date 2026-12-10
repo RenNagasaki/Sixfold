@@ -1,4 +1,3 @@
-import CoreAudio
 import SixfoldEngine
 
 public enum OutputChannel: Int, CaseIterable, Sendable, Identifiable {
@@ -201,9 +200,8 @@ public enum ActiveMode: Int32, CaseIterable, Sendable {
     }
 }
 
+/// Device ids are not part of the config: the engine resolves routes by UID (`RouteEngine.addRoute`).
 public struct RouteConfig: Equatable, Sendable {
-    public var inputDevice: AudioObjectID
-    public var outputDevice: AudioObjectID
     public var inputMap: InputChannelMap
     public var outputMap: [UInt32]
     public var intensity: Float
@@ -215,8 +213,6 @@ public struct RouteConfig: Equatable, Sendable {
     public var detectHoldSec: Float
 
     public init(
-        inputDevice: AudioObjectID,
-        outputDevice: AudioObjectID,
         inputMap: InputChannelMap,
         outputMap: [UInt32],
         intensity: Float,
@@ -227,8 +223,6 @@ public struct RouteConfig: Equatable, Sendable {
         mode: RouteMode,
         detectHoldSec: Float
     ) {
-        self.inputDevice = inputDevice
-        self.outputDevice = outputDevice
         self.inputMap = inputMap
         self.outputMap = outputMap
         self.intensity = intensity
@@ -252,8 +246,6 @@ public struct RouteConfig: Equatable, Sendable {
         let e = c.input_extra
         let extras = [e.0, e.1, e.2, e.3, e.4, e.5].map { $0 == SF_CHANNEL_NONE ? nil : $0 }
         self.init(
-            inputDevice: c.input_device,
-            outputDevice: c.output_device,
             inputMap: InputChannelMap(channels: [c.input_left, c.input_right] + extras)!,
             outputMap: [map.0, map.1, map.2, map.3, map.4, map.5],
             intensity: c.intensity,
@@ -270,8 +262,6 @@ public struct RouteConfig: Equatable, Sendable {
         precondition(outputMap.count == Int(SF_OUTPUT_CHANNELS), "output map needs one entry per output channel")
         let extras = InputRole.extras.map { inputMap[$0] ?? SF_CHANNEL_NONE }
         var c = SfRouteConfig()
-        c.input_device = inputDevice
-        c.output_device = outputDevice
         c.input_left = inputMap.left
         c.input_right = inputMap.right
         c.output_map = (outputMap[0], outputMap[1], outputMap[2], outputMap[3], outputMap[4], outputMap[5])
@@ -288,14 +278,15 @@ public struct RouteConfig: Equatable, Sendable {
 }
 
 public enum RouteState: Equatable, Sendable, CaseIterable {
-    case idle, priming, running, stoppedDeviceLost, stoppedFormatChanged
+    case idle, priming, running, waitingDevice, waitingFormat
 
+    /// Unknown values, and the M2 stop states the engine no longer produces, map to idle.
     public init(_ c: SfRouteState) {
         switch c {
         case SF_ROUTE_PRIMING: self = .priming
         case SF_ROUTE_RUNNING: self = .running
-        case SF_ROUTE_STOPPED_DEVICE_LOST: self = .stoppedDeviceLost
-        case SF_ROUTE_STOPPED_FORMAT_CHANGED: self = .stoppedFormatChanged
+        case SF_ROUTE_WAITING_DEVICE: self = .waitingDevice
+        case SF_ROUTE_WAITING_FORMAT: self = .waitingFormat
         default: self = .idle
         }
     }
@@ -304,8 +295,8 @@ public enum RouteState: Equatable, Sendable, CaseIterable {
         self == .priming || self == .running
     }
 
-    public var isStopped: Bool {
-        self == .stoppedDeviceLost || self == .stoppedFormatChanged
+    public var isWaiting: Bool {
+        self == .waitingDevice || self == .waitingFormat
     }
 
     public var csvName: String {
@@ -313,8 +304,28 @@ public enum RouteState: Equatable, Sendable, CaseIterable {
         case .idle: "idle"
         case .priming: "priming"
         case .running: "running"
-        case .stoppedDeviceLost: "stopped_device_lost"
-        case .stoppedFormatChanged: "stopped_format_changed"
+        case .waitingDevice: "waiting_device"
+        case .waitingFormat: "waiting_format"
+        }
+    }
+}
+
+/// Why a route last left PRIMING/RUNNING because of a device event.
+public enum RouteInterruption: Equatable, Sendable, CaseIterable {
+    case deviceLost, formatChanged
+
+    public init?(raw: Int32) {
+        switch raw {
+        case Int32(SF_ROUTE_STOPPED_DEVICE_LOST.rawValue): self = .deviceLost
+        case Int32(SF_ROUTE_STOPPED_FORMAT_CHANGED.rawValue): self = .formatChanged
+        default: return nil
+        }
+    }
+
+    public var csvName: String {
+        switch self {
+        case .deviceLost: "device_lost"
+        case .formatChanged: "format_changed"
         }
     }
 }
@@ -351,6 +362,10 @@ public struct RouteStats: Equatable, Sendable {
     public var inputSeamFades: UInt64 = 0
     public var outputGapFades: UInt64 = 0
     public var inputSeamsSkipped: UInt64 = 0
+    public var restarts: UInt64 = 0
+    public var lastInterruption: RouteInterruption?
+    /// Error of the last failed (re)start attempt; nil after a successful one.
+    public var lastError: EngineError?
 
     public init() {}
 
@@ -386,6 +401,9 @@ public struct RouteStats: Equatable, Sendable {
         inputSeamFades = c.input_seam_fades
         outputGapFades = c.output_gap_fades
         inputSeamsSkipped = c.input_seams_skipped
+        restarts = c.restarts
+        lastInterruption = RouteInterruption(raw: c.last_interruption)
+        lastError = EngineError(code: c.last_error)
     }
 }
 
@@ -422,6 +440,54 @@ public struct RouteMeters: Equatable, Sendable {
     }
 }
 
+public struct OutputStats: Equatable, Sendable {
+    public var routes: UInt32 = 0
+    public var isRunning = false
+    public var rate: Double = 0
+    public var bufferFrames: UInt32 = 0
+    public var lookaheadMs: Double = 0
+    public var limiterEngagements: UInt64 = 0
+    public var limiterMaxReductionDb: Double = 0
+    public var outputCallbacks: UInt64 = 0
+    public var outputOverloads: UInt64 = 0
+    public var outputDiscontinuities: UInt64 = 0
+
+    public init() {}
+
+    public init(_ c: SfOutputStats) {
+        routes = c.routes
+        isRunning = c.running != 0
+        rate = c.rate
+        bufferFrames = c.buffer_frames
+        lookaheadMs = c.lookahead_ms
+        limiterEngagements = c.limiter_engagements
+        limiterMaxReductionDb = c.limiter_max_reduction_db
+        outputCallbacks = c.output_callbacks
+        outputOverloads = c.output_overloads
+        outputDiscontinuities = c.output_discontinuities
+    }
+}
+
+/// Post-limiter levels of an output device, one entry per `OutputChannel`.
+public struct OutputMeters: Equatable, Sendable {
+    public var peak: [Float]
+    public var rms: [Float]
+
+    public init(
+        peak: [Float] = Array(repeating: 0, count: OutputChannel.allCases.count),
+        rms: [Float] = Array(repeating: 0, count: OutputChannel.allCases.count)
+    ) {
+        self.peak = peak
+        self.rms = rms
+    }
+
+    public init(_ c: SfOutputMeters) {
+        let p = c.peak
+        let r = c.rms
+        self.init(peak: [p.0, p.1, p.2, p.3, p.4, p.5], rms: [r.0, r.1, r.2, r.3, r.4, r.5])
+    }
+}
+
 public enum EngineError: Error, Hashable, Sendable {
     case deviceNotFound
     case channelOutOfRange
@@ -430,6 +496,10 @@ public enum EngineError: Error, Hashable, Sendable {
     case alreadyRunning
     case notRunning
     case invalidArgument
+    case tooManyRoutes
+    case routeNotFound
+    case duplicateRoute
+    case outputMapConflict
     case notImplemented
     case unknown(Int32)
 
@@ -443,6 +513,10 @@ public enum EngineError: Error, Hashable, Sendable {
         case SF_ERR_ALREADY_RUNNING: self = .alreadyRunning
         case SF_ERR_NOT_RUNNING: self = .notRunning
         case SF_ERR_INVALID_ARGUMENT: self = .invalidArgument
+        case SF_ERR_TOO_MANY_ROUTES: self = .tooManyRoutes
+        case SF_ERR_ROUTE_NOT_FOUND: self = .routeNotFound
+        case SF_ERR_DUPLICATE_ROUTE: self = .duplicateRoute
+        case SF_ERR_OUTPUT_MAP_CONFLICT: self = .outputMapConflict
         case SF_ERR_NOT_IMPLEMENTED: self = .notImplemented
         default: self = .unknown(code)
         }
@@ -452,5 +526,27 @@ public enum EngineError: Error, Hashable, Sendable {
         if let error = EngineError(code: code) {
             throw error
         }
+    }
+}
+
+extension EngineError {
+    /// The C result code, for texts that show an error by number.
+    public var code: Int32 {
+        let value: Int = switch self {
+        case .deviceNotFound: SF_ERR_DEVICE_NOT_FOUND
+        case .channelOutOfRange: SF_ERR_CHANNEL_OUT_OF_RANGE
+        case .formatUnsupported: SF_ERR_FORMAT_UNSUPPORTED
+        case .deviceStartFailed: SF_ERR_DEVICE_START_FAILED
+        case .alreadyRunning: SF_ERR_ALREADY_RUNNING
+        case .notRunning: SF_ERR_NOT_RUNNING
+        case .invalidArgument: SF_ERR_INVALID_ARGUMENT
+        case .tooManyRoutes: SF_ERR_TOO_MANY_ROUTES
+        case .routeNotFound: SF_ERR_ROUTE_NOT_FOUND
+        case .duplicateRoute: SF_ERR_DUPLICATE_ROUTE
+        case .outputMapConflict: SF_ERR_OUTPUT_MAP_CONFLICT
+        case .notImplemented: SF_ERR_NOT_IMPLEMENTED
+        case .unknown(let code): Int(code)
+        }
+        return Int32(value)
     }
 }

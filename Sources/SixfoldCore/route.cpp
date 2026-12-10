@@ -65,7 +65,6 @@ void Route::prepare(const RouteFormat& format, const UpmixParams& params, std::u
     upmix_.setParams(params);
     upmix_.prepare(format.outputRate, maxBlock_);
     passthrough_.prepare(format.outputRate, maxBlock_);
-    tone_.prepare(format.outputRate);
     fade_.setSilent();
     mix_.setLength(crossfadeFrames_);
     mix_.setOn();
@@ -94,7 +93,6 @@ void Route::prepare(const RouteFormat& format, const UpmixParams& params, std::u
 
     setParams(params);
     paramsSeen_ = paramsVersion_.load(std::memory_order_relaxed);
-    toneChannel_.store(TestTone::kOff, std::memory_order_relaxed);
     mode_.store(static_cast<int>(RouteMode::Auto), std::memory_order_relaxed);
     stopRequested_.store(false, std::memory_order_relaxed);
     inputBlockSeen_.store(0, std::memory_order_relaxed);
@@ -121,10 +119,6 @@ void Route::setParams(const UpmixParams& params) {
     crossoverHz_.store(params.crossoverHz, std::memory_order_relaxed);
     lfeGainDb_.store(params.lfeGainDb, std::memory_order_relaxed);
     paramsVersion_.store(version + 2, std::memory_order_release);
-}
-
-void Route::setTestTone(int channel) {
-    toneChannel_.store(channel, std::memory_order_relaxed);
 }
 
 void Route::setMode(RouteMode mode) {
@@ -249,7 +243,6 @@ void Route::applyControl() {
             paramsSeen_ = version;
         }
     }
-    tone_.setChannel(toneChannel_.load(std::memory_order_relaxed));
     if (!stopApplied_ && stopRequested_.load(std::memory_order_acquire)) {
         stopApplied_ = true;
         fade_.fadeOut(stopFadeFrames_);
@@ -418,9 +411,6 @@ void Route::render(float* const* out6, std::size_t frames, std::size_t audible) 
         passthrough_.process(roles, passthrough, audible);
         if (!mix_.isOn() && !mix_.isSilent()) {
             mixBranches(out6, audible);
-        }
-        if (tone_.channel() != TestTone::kOff || tone_.soundingChannel() != TestTone::kOff) {
-            tone_.process(out6, audible);
         }
         fade_.apply(out6, kChannelsOut, audible);
         gapFade_.apply(out6, kChannelsOut, audible);

@@ -1,0 +1,342 @@
+import SixfoldKit
+import SwiftUI
+
+struct HintText: View {
+    let text: String
+    var color: Color = .orange
+
+    var body: some View {
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(color)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+struct MessageBanner: View {
+    let text: String
+
+    var body: some View {
+        Label(text, systemImage: "exclamationmark.triangle")
+            .font(.callout)
+            .foregroundStyle(.orange)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+struct DeviceOptionsContent: View {
+    let options: [DeviceOption]
+
+    var body: some View {
+        ForEach(options) { option in
+            Text(option.name).tag(option.id)
+        }
+    }
+}
+
+struct OptionalDeviceOptionsContent: View {
+    let l10n: L10n
+    let options: [DeviceOption]
+
+    var body: some View {
+        Text(l10n(.deviceNone)).tag(String?.none)
+        ForEach(options) { option in
+            Text(option.name).tag(Optional(option.id))
+        }
+    }
+}
+
+struct InputMapEditor: View {
+    let model: SettingsWindowModel
+
+    private var l10n: L10n { model.l10n }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(l10n(.inputChannels))
+                Spacer()
+                Text(l10n(.outputStartingAt)).foregroundStyle(.secondary)
+                Picker(l10n(.inputFirstChannel), selection: Binding(
+                    get: { model.inputContiguousStart },
+                    set: { if let first = $0 { model.setFirstInputChannel(first) } }
+                )) {
+                    Text(l10n(.outputMapCustom)).tag(UInt32?.none)
+                    ForEach(model.inputFirstChannelOptions, id: \.self) { first in
+                        Text(model.channelLabel(first)).tag(Optional(first))
+                    }
+                }
+                .labelsHidden()
+                .fixedSize()
+                .accessibilityLabel(l10n(.inputFirstChannel))
+            }
+            DisclosureGroup(l10n(.outputAssign)) {
+                Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 4) {
+                    ForEach(Array(stride(from: 0, to: InputRole.allCases.count, by: 2)), id: \.self) { first in
+                        GridRow { pickers(InputRole.allCases[first..<first + 2]) }
+                    }
+                }
+                .padding(.top, 4)
+            }
+            if let hint = model.inputMapHint, hint != model.messageText {
+                HintText(text: hint)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func pickers(_ roles: ArraySlice<InputRole>) -> some View {
+        ForEach(roles) { role in
+            Text(model.shortName(role)).foregroundStyle(.secondary)
+            Picker(model.inputChannelLabel(role), selection: Binding(
+                get: { model.inputMap[role] },
+                set: { model.setInputChannel(role, to: $0) }
+            )) {
+                if !role.isRequired {
+                    Text(l10n(.inputNotUsed)).tag(UInt32?.none)
+                }
+                ForEach(model.inputChannelOptions, id: \.self) { channel in
+                    Text(model.channelLabel(channel)).tag(Optional(channel))
+                }
+            }
+            .labelsHidden()
+            .fixedSize()
+            .accessibilityLabel(model.inputChannelLabel(role))
+        }
+    }
+}
+
+struct OutputMapEditor: View {
+    let model: SettingsWindowModel
+
+    private var l10n: L10n { model.l10n }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(l10n(.outputChannels))
+                Spacer()
+                Text(l10n(.outputStartingAt)).foregroundStyle(.secondary)
+                Picker(l10n(.outputFirstChannel), selection: Binding(
+                    get: { model.outputContiguousStart },
+                    set: { if let first = $0 { model.setFirstOutputChannel(first) } }
+                )) {
+                    Text(l10n(.outputMapCustom)).tag(UInt32?.none)
+                    ForEach(model.firstChannelOptions, id: \.self) { first in
+                        Text(model.channelLabel(first)).tag(Optional(first))
+                    }
+                }
+                .labelsHidden()
+                .fixedSize()
+                .accessibilityLabel(l10n(.outputFirstChannel))
+            }
+            DisclosureGroup(l10n(.outputAssign)) {
+                Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 4) {
+                    GridRow { pickers(OutputChannel.allCases.prefix(3)) }
+                    GridRow { pickers(OutputChannel.allCases.suffix(3)) }
+                }
+                .padding(.top, 4)
+            }
+            if let hint = model.outputMapHint, hint != model.messageText {
+                HintText(text: hint)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func pickers(_ channels: ArraySlice<OutputChannel>) -> some View {
+        ForEach(channels) { channel in
+            Text(model.shortName(channel)).foregroundStyle(.secondary)
+            Picker(model.outputChannelLabel(channel), selection: Binding(
+                get: { model.outputMap[channel] },
+                set: { model.setOutputChannel(channel, to: $0) }
+            )) {
+                ForEach(model.outputChannelOptions, id: \.self) { deviceChannel in
+                    Text(model.channelLabel(deviceChannel)).tag(deviceChannel)
+                }
+            }
+            .labelsHidden()
+            .fixedSize()
+            .accessibilityLabel(model.outputChannelLabel(channel))
+        }
+    }
+}
+
+struct ModeEditor: View {
+    let model: SettingsWindowModel
+
+    private var l10n: L10n { model.l10n }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Picker(l10n(.mode), selection: Binding(
+                get: { model.mode },
+                set: { model.setMode($0) }
+            )) {
+                ForEach(RouteMode.allCases) { mode in
+                    Text(model.modeLabel(mode)).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .accessibilityLabel(l10n(.mode))
+            Stepper(value: Binding(
+                get: { Double(model.detectHold) },
+                set: { model.setDetectHold(Float($0)) }
+            ), in: Self.holdRange, step: 1) {
+                Text(l10n(.formatLabeled, l10n(.detectHold), model.detectHoldText))
+            }
+            .accessibilityLabel(l10n(.detectHold))
+            .accessibilityValue(model.detectHoldText)
+        }
+    }
+
+    private static let holdRange = Double(RoutePreferences.detectHoldRange.lowerBound)...Double(RoutePreferences.detectHoldRange.upperBound)
+}
+
+struct IntensityEditor: View {
+    let model: SettingsWindowModel
+
+    private var l10n: L10n { model.l10n }
+
+    var body: some View {
+        HStack {
+            Text(l10n(.intensitySubtle)).font(.caption).foregroundStyle(.secondary)
+            Slider(value: Binding(
+                get: { Double(model.intensity) },
+                set: { model.setIntensity(Float($0)) }
+            ), in: Double(RoutePreferences.intensityRange.lowerBound)...Double(RoutePreferences.intensityRange.upperBound))
+            .accessibilityLabel(l10n(.intensity))
+            .accessibilityValue(model.intensityText)
+            Text(l10n(.intensityEnveloping)).font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
+struct BassManagementEditor: View {
+    let model: SettingsWindowModel
+
+    private var l10n: L10n { model.l10n }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(l10n(.smallSpeakers))
+            HStack {
+                ForEach(model.speakerGroups) { group in
+                    Toggle(group.label, isOn: Binding(
+                        get: { model.smallSpeakers.isSuperset(of: group.mask) },
+                        set: { model.setSmall(group.mask, isSmall: $0) }
+                    ))
+                    .toggleStyle(.checkbox)
+                    .accessibilityLabel(l10n(.formatLabeled, l10n(.smallSpeakers), group.label))
+                }
+            }
+            Picker(l10n(.crossover), selection: Binding(
+                get: { model.crossoverHz },
+                set: { model.setCrossover($0) }
+            )) {
+                ForEach(SettingsWindowModel.crossoverOptions, id: \.self) { hz in
+                    Text(model.crossoverLabel(hz)).tag(hz)
+                }
+            }
+            .pickerStyle(.segmented)
+            .accessibilityLabel(l10n(.crossover))
+            if let note = model.bassManagementNote {
+                HintText(text: note, color: .secondary)
+            }
+        }
+    }
+}
+
+struct TestToneEditor: View {
+    let model: SettingsWindowModel
+
+    private var l10n: L10n { model.l10n }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 4) {
+                ForEach(OutputChannel.allCases) { channel in
+                    toneButton(model.shortName(channel), label: model.testToneLabel(channel), channel: channel)
+                }
+                toneButton(l10n(.testToneOff), label: l10n(.formatLabeled, l10n(.testTone), l10n(.testToneOff)), channel: nil)
+            }
+            .disabled(!model.canUseTestTone)
+            if let note = model.testToneNote {
+                HintText(text: note, color: .secondary)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func toneButton(_ title: String, label: String, channel: OutputChannel?) -> some View {
+        let selected = model.testTone == channel
+        Button(title) { model.setTestTone(channel) }
+            .buttonStyle(.bordered)
+            .tint(selected ? .accentColor : nil)
+            .controlSize(.small)
+            .accessibilityLabel(label)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+struct MeterStrip: View {
+    let rows: [MeterRow]
+
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 6) {
+            ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+                if index > 0, !row.isInput, rows[index - 1].isInput {
+                    Divider().frame(height: MeterBar.height)
+                }
+                MeterBar(row: row)
+            }
+        }
+    }
+}
+
+struct MeterBar: View {
+    let row: MeterRow
+
+    static let height: CGFloat = 72
+
+    var body: some View {
+        VStack(spacing: 3) {
+            ZStack(alignment: .bottom) {
+                RoundedRectangle(cornerRadius: 2).fill(.quaternary)
+                RoundedRectangle(cornerRadius: 2)
+                    .fill(.green.opacity(0.45))
+                    .frame(height: Self.height * MeterReading.fraction(row.reading.peakDb))
+                RoundedRectangle(cornerRadius: 2)
+                    .fill(.green)
+                    .frame(height: Self.height * MeterReading.fraction(row.reading.rmsDb))
+                Rectangle()
+                    .fill(row.reading.holdDb > -1 ? Color.red : Color.primary)
+                    .frame(height: 2)
+                    .offset(y: -Self.height * MeterReading.fraction(row.reading.holdDb) + 1)
+                    .opacity(row.reading.holdDb > MeterReading.floorDb ? 1 : 0)
+            }
+            .frame(width: 14, height: Self.height)
+            Text(row.shortLabel).font(.caption2).foregroundStyle(.secondary)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(row.accessibilityLabel)
+        .accessibilityValue(row.valueText)
+    }
+}
+
+struct CounterGrid: View {
+    let rows: [CounterRow]
+
+    var body: some View {
+        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 2) {
+            ForEach(rows) { row in
+                GridRow {
+                    Text(row.label).foregroundStyle(.secondary)
+                    Text(row.value).monospacedDigit().textSelection(.enabled)
+                }
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .font(.caption)
+    }
+}

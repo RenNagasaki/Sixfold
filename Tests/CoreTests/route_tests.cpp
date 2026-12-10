@@ -278,56 +278,6 @@ TEST_CASE("route counts an overrun when the output stops pulling") {
     CHECK(h.route.stats().pushes == pushes);
 }
 
-TEST_CASE("route test tone on channel 3 replaces the upmix and appears only on output 3") {
-    UpmixParams params;
-    params.intensity = 1.0f;
-    Harness h(RouteFormat{kRate, kRate, 512, 2.0}, params,
-              [](std::uint64_t frame, float& left, float& right) {
-                  left = static_cast<float>(sineAt(frame, kToneHz));
-                  right = left;
-              },
-              true);
-    const DeviceClock clock{kRate, 0.0, 512, 512, 0.0, 0.0};
-    ClockSim sim(clock, clock, 13);
-    auto run = [&](double until) {
-        sim.runUntil(
-            until, [&](std::size_t frames, double t) { h.push(frames, t); },
-            [&](std::size_t frames, double t) { h.pull(frames, t); });
-    };
-    run(0.5);
-    const std::size_t toneStart = h.outputFrames;
-    h.route.setTestTone(3);
-    run(0.8);
-    const std::size_t from = toneStart + 4800;
-    const std::size_t to = h.outputFrames;
-    for (std::size_t c = 0; c < Route::kChannelsOut; ++c) {
-        if (c == 3) {
-            continue;
-        }
-        CAPTURE(c);
-        double peak = 0.0;
-        for (std::size_t n = from; n < to; ++n) {
-            peak = std::max(peak, static_cast<double>(std::fabs(h.output[c][n])));
-        }
-        CHECK(peak == 0.0);
-    }
-    double sum = 0.0;
-    for (std::size_t n = from; n < to; ++n) {
-        sum += static_cast<double>(h.output[3][n]) * h.output[3][n];
-    }
-    // 50 Hz at -20 dBFS RMS over a whole number of periods (12000 frames = 12.5 periods, so about).
-    CHECK(std::sqrt(sum / static_cast<double>(to - from)) == doctest::Approx(0.1).epsilon(0.02));
-
-    h.route.setTestTone(-1);
-    const std::size_t offStart = h.outputFrames;
-    run(1.0);
-    double centre = 0.0;
-    for (std::size_t n = offStart + 4800; n < h.outputFrames; ++n) {
-        centre = std::max(centre, static_cast<double>(std::fabs(h.output[2][n])));
-    }
-    CHECK(centre == doctest::Approx(kAmplitude).epsilon(0.01));
-}
-
 TEST_CASE("route pull of 3 * maxBlockFrames + 7 equals the chunked calls") {
     const std::size_t maxBlock = 64;
     UpmixParams params;
@@ -417,7 +367,7 @@ TEST_CASE("route meters return the window that ended at the previous read") {
     CHECK(output.rms[3] == 0.0f);
 }
 
-TEST_CASE("route push and pull do not allocate, through priming, params, tone, discard, underrun and stop") {
+TEST_CASE("route push and pull do not allocate, through priming, params, discard, underrun and stop") {
     UpmixParams params;
     params.intensity = 0.7f;
     Harness h(RouteFormat{44100.0, 48000.0, 1024, 5.0}, params, sineOnLeft());
@@ -448,10 +398,6 @@ TEST_CASE("route push and pull do not allocate, through priming, params, tone, d
                 changed.smallMask = 0x37;
                 changed.crossoverHz = 120.0f;
                 h.route.setParams(changed);
-                h.route.setTestTone(static_cast<int>(now * 1000.0) % 6);
-            }
-            if (now >= 2.0 && now < 2.02) {
-                h.route.setTestTone(-1);
             }
             if (now >= 5.5) {
                 h.route.requestStop();

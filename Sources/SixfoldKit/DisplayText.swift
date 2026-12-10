@@ -1,0 +1,352 @@
+import Foundation
+
+public enum StatusMessage: Equatable, Sendable {
+    case microphoneDenied
+    case deviceUnavailable
+    case engine(EngineError)
+    case soakLogFailed
+    case outputMap(OutputMapProblem)
+    case inputMap(InputMapProblem)
+    case settings(SettingsError)
+}
+
+public struct DeviceOption: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let name: String
+    public let isAvailable: Bool
+
+    public init(id: String, name: String, isAvailable: Bool) {
+        self.id = id
+        self.name = name
+        self.isAvailable = isAvailable
+    }
+}
+
+public struct CounterRow: Identifiable, Equatable, Sendable {
+    public let id: L10nKey
+    public let label: String
+    public let value: String
+}
+
+public struct MeterRow: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let isInput: Bool
+    public let shortLabel: String
+    public let accessibilityLabel: String
+    public let reading: MeterReading
+    public let valueText: String
+}
+
+public struct SpeakerGroup: Identifiable, Equatable, Sendable {
+    public let id: L10nKey
+    public let mask: SpeakerMask
+    public let label: String
+}
+
+/// Localized texts shared by the menu and the settings window.
+public struct DisplayText: Sendable {
+    public let l10n: L10n
+
+    public init(l10n: L10n) {
+        self.l10n = l10n
+    }
+
+    public func routeLabel(input: String, output: String) -> String {
+        l10n(.routeLabel, input, output)
+    }
+
+    /// Off while disabled; format and mode while active; the waiting state with its reason.
+    public func routeStatus(isEnabled: Bool, stats: RouteStats, mode: RouteMode) -> String {
+        guard isEnabled else { return l10n(.statusOff) }
+        switch stats.state {
+        case .priming, .running:
+            let active: L10nKey = stats.activeMode == .passthrough ? .modePassthrough : .modeUpmix
+            let setting: L10nKey = mode == .auto ? .statusSettingAuto : .statusSettingManual
+            return l10n(.statusRunning, l10n(Self.formatKey(stats.inputFormat)), l10n(active), l10n(setting))
+        case .waitingDevice:
+            return withReason(l10n(.statusWaitingDevice), stats: stats)
+        case .waitingFormat:
+            return withReason(l10n(.statusWaitingFormat), stats: stats)
+        case .idle:
+            return l10n(.statusNotRunning)
+        }
+    }
+
+    /// The last failed start wins over the interruption that made the route wait.
+    public func waitingReason(_ stats: RouteStats) -> String? {
+        if let error = stats.lastError {
+            return reason(error)
+        }
+        return stats.lastInterruption.map(interruption)
+    }
+
+    public func interruption(_ interruption: RouteInterruption) -> String {
+        switch interruption {
+        case .deviceLost: l10n(.reasonDeviceLost)
+        case .formatChanged: l10n(.reasonFormatChanged)
+        }
+    }
+
+    public func reason(_ error: EngineError) -> String {
+        switch error {
+        case .deviceNotFound: l10n(.reasonDeviceNotFound)
+        case .channelOutOfRange: l10n(.reasonChannelOutOfRange)
+        case .formatUnsupported: l10n(.reasonFormatUnsupported)
+        case .deviceStartFailed: l10n(.reasonDeviceStartFailed)
+        default: l10n(.reasonErrorCode, String(error.code))
+        }
+    }
+
+    private func withReason(_ base: String, stats: RouteStats) -> String {
+        waitingReason(stats).map { l10n(.statusWithReason, base, $0) } ?? base
+    }
+
+    /// `name` turns a device UID into the name shown to the user.
+    public func message(_ message: StatusMessage, name: (String) -> String) -> String {
+        switch message {
+        case .microphoneDenied: l10n(.messageMicrophoneDenied)
+        case .deviceUnavailable: l10n(.messageDeviceUnavailable)
+        case .soakLogFailed: l10n(.messageSoakLogFailed)
+        case .outputMap(.outOfRange(let role, let channel, let available)):
+            l10n(.messageOutputMapOutOfRange, channelLabel(channel), shortName(role), l10n.integer(UInt64(available)))
+        case .outputMap(.duplicate(let first, let second, let channel)):
+            l10n(.messageOutputMapDuplicate, shortName(first), shortName(second), channelLabel(channel))
+        case .inputMap(.outOfRange(let role, let channel, let available)):
+            l10n(.messageInputMapOutOfRange, channelLabel(channel), shortName(role), l10n.integer(UInt64(available)))
+        case .inputMap(.duplicate(let first, let second, let channel)):
+            l10n(.messageInputMapDuplicate, shortName(first), shortName(second), channelLabel(channel))
+        case .settings(.duplicateRoute(let key)):
+            l10n(.messageDuplicateRoute, name(key.inputUID), name(key.outputUID))
+        case .settings(.tooManyRoutes(let outputUID)):
+            l10n(.messageTooManyRoutes, name(outputUID), l10n.integer(UInt64(SixfoldSettings.maxRoutesPerOutput)))
+        case .engine(let error): self.error(error)
+        }
+    }
+
+    public func error(_ error: EngineError) -> String {
+        switch error {
+        case .deviceNotFound: l10n(.errorDeviceNotFound)
+        case .channelOutOfRange: l10n(.errorChannelOutOfRange)
+        case .formatUnsupported: l10n(.errorFormatUnsupported)
+        case .deviceStartFailed: l10n(.errorDeviceStartFailed)
+        case .alreadyRunning: l10n(.errorAlreadyRunning)
+        case .notRunning: l10n(.errorNotRunning)
+        case .invalidArgument: l10n(.errorInvalidArgument)
+        case .tooManyRoutes: l10n(.errorTooManyRoutes)
+        case .routeNotFound: l10n(.errorRouteNotFound)
+        case .duplicateRoute: l10n(.errorDuplicateRoute)
+        case .outputMapConflict: l10n(.errorOutputMapConflict)
+        case .notImplemented: l10n(.errorNotImplemented)
+        case .unknown(let code): l10n(.errorUnknown, String(code))
+        }
+    }
+
+    public func state(_ state: RouteState) -> String {
+        switch state {
+        case .idle: l10n(.stateIdle)
+        case .priming: l10n(.statePriming)
+        case .running: l10n(.stateRunning)
+        case .waitingDevice: l10n(.stateWaitingDevice)
+        case .waitingFormat: l10n(.stateWaitingFormat)
+        }
+    }
+
+    public func channelLabel(_ channel: UInt32) -> String {
+        l10n.integer(UInt64(channel) + 1)
+    }
+
+    /// "3-8" for a contiguous map, otherwise the device channels in L R C LFE Ls Rs order.
+    public func outputChannels(_ map: OutputChannelMap) -> String {
+        if let first = map.contiguousStart {
+            return "\(channelLabel(first))-\(channelLabel(first + UInt32(map.channels.count) - 1))"
+        }
+        return map.channels.map(channelLabel).joined(separator: ", ")
+    }
+
+    public func feedbackWarning(_ channels: [UInt32]) -> String? {
+        guard !channels.isEmpty else { return nil }
+        return l10n(.warningFeedback, channels.map(channelLabel).joined(separator: ", "))
+    }
+
+    public func shortName(_ channel: OutputChannel) -> String {
+        l10n(Self.shortKey(InputRole(rawValue: channel.rawValue)!))
+    }
+
+    public func shortName(_ role: InputRole) -> String {
+        l10n(Self.shortKey(role))
+    }
+
+    public func longName(_ channel: OutputChannel) -> String {
+        l10n(Self.longKey(InputRole(rawValue: channel.rawValue)!))
+    }
+
+    public func longName(_ role: InputRole) -> String {
+        l10n(Self.longKey(role))
+    }
+
+    public func inputChannelLabel(_ role: InputRole) -> String {
+        l10n(.inputChannelFor, longName(role))
+    }
+
+    public func outputChannelLabel(_ channel: OutputChannel) -> String {
+        l10n(.outputChannelFor, longName(channel))
+    }
+
+    public func testToneLabel(_ channel: OutputChannel) -> String {
+        l10n(.testToneChannel, longName(channel))
+    }
+
+    public func modeLabel(_ mode: RouteMode) -> String {
+        switch mode {
+        case .auto: l10n(.modeAuto)
+        case .upmix: l10n(.modeUpmix)
+        case .passthrough: l10n(.modePassthrough)
+        }
+    }
+
+    public func crossoverLabel(_ hz: Float) -> String {
+        l10n(.formatHertz, l10n.number(Double(hz), fractionDigits: 0))
+    }
+
+    public func secondsText(_ seconds: Float) -> String {
+        l10n(.formatSeconds, l10n.number(Double(seconds), fractionDigits: 0))
+    }
+
+    public func percentText(_ fraction: Float) -> String {
+        l10n(.formatPercent, l10n.number(Double(fraction * 100), fractionDigits: 0))
+    }
+
+    public var speakerGroups: [SpeakerGroup] {
+        [
+            SpeakerGroup(id: .smallMains, mask: .mains, label: l10n(.smallMains)),
+            SpeakerGroup(id: .smallCenter, mask: .center, label: l10n(.smallCenter)),
+            SpeakerGroup(id: .smallSurrounds, mask: .surrounds, label: l10n(.smallSurrounds)),
+        ]
+    }
+
+    /// Input rows only for the wired roles, then one row per output channel.
+    public func meterRows(input: [MeterReading]?, wiredRoles: [InputRole], output: [MeterReading]) -> [MeterRow] {
+        let inputs = input.map { readings in
+            wiredRoles.map { role in
+                meterRow(
+                    id: "in.\(role.rawValue)", isInput: true, shortLabel: shortName(role),
+                    accessibilityLabel: l10n(.meterInput, longName(role)), reading: readings[role.rawValue]
+                )
+            }
+        } ?? []
+        let outputs = OutputChannel.allCases.map { channel in
+            meterRow(
+                id: "out.\(channel.rawValue)", isInput: false, shortLabel: shortName(channel),
+                accessibilityLabel: l10n(.meterOutput, longName(channel)), reading: output[channel.rawValue]
+            )
+        }
+        return inputs + outputs
+    }
+
+    private func meterRow(id: String, isInput: Bool, shortLabel: String, accessibilityLabel: String, reading: MeterReading) -> MeterRow {
+        MeterRow(
+            id: id,
+            isInput: isInput,
+            shortLabel: shortLabel,
+            accessibilityLabel: accessibilityLabel,
+            reading: reading,
+            valueText: l10n(.formatDbfs, l10n.number(Double(reading.peakDb), fractionDigits: 1))
+        )
+    }
+
+    public func routeCounters(_ s: RouteStats) -> [CounterRow] {
+        let unavailable = l10n(.valueUnavailable)
+        let fill: String
+        if s.inputRate > 0 {
+            fill = l10n(
+                .formatMillisecondsPair,
+                l10n.number(s.fillFrames / s.inputRate * 1000, fractionDigits: 1),
+                l10n.number(s.targetFillFrames / s.inputRate * 1000, fractionDigits: 1)
+            )
+        } else {
+            fill = unavailable
+        }
+        return [
+            row(.counterState, state(s.state)),
+            row(.counterFill, fill),
+            row(.counterDrift, l10n(.formatPpm, l10n.signedNumber(s.driftPpm, fractionDigits: 1))),
+            row(.counterRatio, l10n.number(s.ratio, fractionDigits: 6)),
+            row(.counterUnderruns, l10n.integer(s.underruns)),
+            row(.counterOverruns, l10n.integer(s.overruns)),
+            row(.counterExcessDiscards, l10n.integer(s.excessDiscards)),
+            row(.counterOverloads, l10n(.formatPair, l10n.integer(s.inputOverloads), l10n.integer(s.outputOverloads))),
+            row(.counterLatency, l10n(.formatMilliseconds, l10n.number(s.internalLatencyMs, fractionDigits: 1))),
+            row(.counterInputGaps, gaps(s.inputDiscontinuities, frames: s.lastInputGapFrames, at: s.lastInputGapSec)),
+            row(.counterOutputGaps, gaps(s.outputDiscontinuities, frames: s.lastOutputGapFrames, at: s.lastOutputGapSec)),
+            row(.counterModeSwitches, l10n.integer(s.modeSwitches)),
+            row(.counterSeamFades, l10n.integer(s.inputSeamFades)),
+            row(.counterSeamsSkipped, l10n.integer(s.inputSeamsSkipped)),
+            row(.counterGapFades, l10n.integer(s.outputGapFades)),
+            row(.counterRestarts, l10n.integer(s.restarts)),
+            row(.counterLastInterruption, s.lastInterruption.map(interruption) ?? unavailable),
+            row(.counterLastError, s.lastError.map(reason) ?? unavailable),
+        ]
+    }
+
+    public func outputCounters(_ s: OutputStats) -> [CounterRow] {
+        [
+            row(.counterOutputRoutes, l10n.integer(UInt64(s.routes))),
+            row(.counterState, l10n(s.isRunning ? .stateRunning : .stateIdle)),
+            row(.counterRate, s.rate > 0 ? l10n(.formatHertz, l10n.number(s.rate, fractionDigits: 0)) : l10n(.valueUnavailable)),
+            row(.counterBuffer, l10n(.formatFrames, l10n.integer(UInt64(s.bufferFrames)))),
+            row(.counterLookahead, l10n(.formatMilliseconds, l10n.number(s.lookaheadMs, fractionDigits: 1))),
+            row(.counterLimiterEngagements, l10n.integer(s.limiterEngagements)),
+            row(.counterLimiterMaxReduction, l10n(.formatDb, l10n.number(s.limiterMaxReductionDb, fractionDigits: 1))),
+            row(.counterOutputGaps, l10n.integer(s.outputDiscontinuities)),
+        ]
+    }
+
+    private func row(_ key: L10nKey, _ value: String) -> CounterRow {
+        CounterRow(id: key, label: l10n(key), value: value)
+    }
+
+    private func gaps(_ count: UInt64, frames: Double, at seconds: Double) -> String {
+        guard count > 0 else { return l10n.integer(count) }
+        return l10n(
+            .formatGaps,
+            l10n.integer(count),
+            l10n.signedNumber(frames, fractionDigits: 1),
+            l10n.number(seconds, fractionDigits: 1)
+        )
+    }
+
+    private static func formatKey(_ format: InputFormat) -> L10nKey {
+        switch format {
+        case .none: .inputFormatNone
+        case .stereo: .inputFormatStereo
+        case .surround51: .inputFormat51
+        case .surround71: .inputFormat71
+        }
+    }
+
+    private static func shortKey(_ role: InputRole) -> L10nKey {
+        switch role {
+        case .left: .channelShortLeft
+        case .right: .channelShortRight
+        case .center: .channelShortCenter
+        case .lfe: .channelShortLfe
+        case .leftSurround: .channelShortLeftSurround
+        case .rightSurround: .channelShortRightSurround
+        case .leftBack: .channelShortLeftBack
+        case .rightBack: .channelShortRightBack
+        }
+    }
+
+    private static func longKey(_ role: InputRole) -> L10nKey {
+        switch role {
+        case .left: .channelLeft
+        case .right: .channelRight
+        case .center: .channelCenter
+        case .lfe: .channelLfe
+        case .leftSurround: .channelLeftSurround
+        case .rightSurround: .channelRightSurround
+        case .leftBack: .channelLeftBack
+        case .rightBack: .channelRightBack
+        }
+    }
+}

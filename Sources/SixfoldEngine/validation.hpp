@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <string>
 
 namespace sixfold::engine {
 
@@ -19,7 +20,22 @@ int32_t validateSafetyMs(float safetyMs);
 int32_t validateMode(int32_t mode);
 int32_t validateDetectHold(float seconds);
 
-int32_t validateRoute(const SfRouteConfig* config, const std::optional<DeviceDescription>& input,
-                      const std::optional<DeviceDescription>& output);
+// Device independent: parameter ranges, then output map duplicates, then input role duplicates.
+int32_t validateRouteConfig(const SfRouteConfig* config);
+
+// SF_ERR_DEVICE_NOT_FOUND unless the device exists, is alive and carries the UID.
+int32_t validatePresence(const std::optional<DeviceDescription>& device, const std::string& uid);
+// Channel range, then float32 for every wired input role.
+int32_t validateInputChannels(const SfRouteConfig& config, const DeviceDescription& input);
+int32_t validateInputFormat(const SfRouteConfig& config, const DeviceDescription& input);
+// Channel range, then float32 for every mapped output channel.
+int32_t validateOutputChannels(const std::uint32_t* outputMap, const DeviceDescription& output);
+int32_t validateOutputFormat(const std::uint32_t* outputMap, const DeviceDescription& output);
+int32_t validateRateRatio(double inputRate, double outputRate);
+
+// First failure wins: config, presence of both devices, input range, output range, input format,
+// output format, rate ratio. Input and output may be the same device.
+int32_t validateRoute(const SfRouteConfig* config, const std::string& inputUid, const std::string& outputUid,
+                      const std::optional<DeviceDescription>& input, const std::optional<DeviceDescription>& output);
 
 }

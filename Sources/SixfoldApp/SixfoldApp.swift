@@ -2,38 +2,92 @@ import AppKit
 import SixfoldKit
 import SwiftUI
 
+// SceneBuilder has no `if #available`, so the macOS 15 launch modifiers need their own App type.
 @main
+enum SixfoldMain {
+    static func main() {
+        if #available(macOS 15, *) {
+            SixfoldApp.main()
+        } else {
+            LegacySixfoldApp.main()
+        }
+    }
+}
+
+@available(macOS 15, *)
 struct SixfoldApp: App {
-    @State private var model: MenuViewModel
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @State private var app = AppComposition()
+
+    var body: some Scene {
+        AppScenes(
+            app: app,
+            settingsWindow: app.settingsWindow()
+                .defaultLaunchBehavior(.suppressed)
+                .restorationBehavior(.disabled)
+        )
+    }
+}
+
+struct LegacySixfoldApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @State private var app = AppComposition()
+
+    var body: some Scene {
+        AppScenes(app: app, settingsWindow: app.settingsWindow())
+    }
+}
+
+@MainActor
+final class AppComposition {
+    let menu: MenuModel
+    let settings: SettingsWindowModel
+    let presenter = SettingsWindowPresenter()
 
     init() {
         let clock = SystemClock()
-        let model = MenuViewModel(
-            catalog: CoreAudioDeviceCatalog(),
+        let l10n = L10n()
+        let controller = RoutesController(
             engine: CoreRouteEngine(),
+            catalog: CoreAudioDeviceCatalog(),
             permission: AVCaptureMicrophonePermission(),
-            settings: UserDefaultsRouteSettingsStore(defaults: .standard),
+            store: UserDefaultsSettingsStore(defaults: .standard),
             soakLogger: CsvSoakLogger(directory: CsvSoakLogger.defaultDirectory, clock: clock),
-            meterScheduler: TimerScheduler(),
             statsScheduler: TimerScheduler(),
+            meterScheduler: TimerScheduler(),
             clock: clock,
-            activity: ProcessActivityGuard(),
-            l10n: L10n()
+            activity: ProcessActivityGuard()
         )
-        _model = State(initialValue: model)
-        Task { await model.observeCatalogChanges() }
+        menu = MenuModel(controller: controller, l10n: l10n)
+        settings = SettingsWindowModel(controller: controller, l10n: l10n)
+        Task { await controller.observeCatalogChanges() }
     }
 
+    func settingsWindow() -> some Scene {
+        Window(settings.l10n(.settingsTitle), id: SettingsWindowPresenter.windowID) {
+            SettingsWindowView(model: self.settings, presenter: self.presenter)
+        }
+        .defaultSize(width: 860, height: 680)
+    }
+}
+
+struct AppScenes<SettingsWindow: Scene>: Scene {
+    let app: AppComposition
+    let settingsWindow: SettingsWindow
+
+    // The menu bar extra comes first so that the window is not the primary scene opened at launch.
     var body: some Scene {
         MenuBarExtra {
-            MenuContentView(model: model) {
-                model.shutdown()
+            MenuContentView(model: app.menu, presenter: app.presenter) {
+                app.menu.shutdown()
                 NSApplication.shared.terminate(nil)
             }
         } label: {
-            Image(systemName: model.isRouteActive ? "hifispeaker.2.fill" : "hifispeaker.2")
-                .accessibilityLabel(model.l10n(.appName))
+            Image(systemName: app.menu.hasEnabledRoutes ? "hifispeaker.2.fill" : "hifispeaker.2")
+                .accessibilityLabel(app.menu.l10n(.appName))
         }
         .menuBarExtraStyle(.window)
+
+        settingsWindow
     }
 }

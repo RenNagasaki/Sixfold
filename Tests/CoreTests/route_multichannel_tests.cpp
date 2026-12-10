@@ -375,91 +375,6 @@ TEST_CASE("route mode change while priming jumps to the target without a crossfa
     }
 }
 
-TEST_CASE("route test tone on C in passthrough appears only on output C") {
-    Harness h(
-        RouteFormat{kRate, kRate, 512, 2.0}, plainUpmix(),
-        [](std::uint64_t frame, Roles& roles) {
-            for (std::size_t r = 0; r < 6; ++r) {
-                roles[r] = static_cast<float>(sineAt(frame, kToneHz));
-            }
-        },
-        true, kMask51);
-    h.route.setMode(RouteMode::Passthrough);
-    const DeviceClock clock{kRate, 0.0, 512, 512, 0.0, 0.0};
-    ClockSim sim(clock, clock, 59);
-    auto run = [&](double until) {
-        sim.runUntil(
-            until, [&](std::size_t frames, double t) { h.push(frames, t); },
-            [&](std::size_t frames, double t) { h.pull(frames, t); });
-    };
-    run(0.5);
-    const std::size_t toneStart = h.outputFrames;
-    h.route.setTestTone(2);
-    run(0.9);
-    const std::size_t from = toneStart + 4800;
-    const std::size_t to = h.outputFrames;
-    for (std::size_t c = 0; c < Route::kChannelsOut; ++c) {
-        if (c == 2) {
-            continue;
-        }
-        CAPTURE(c);
-        for (std::size_t n = from; n < to; ++n) {
-            REQUIRE(h.output[c][n] == 0.0f);
-        }
-    }
-    double sum = 0.0;
-    REQUIRE(from + 9600 <= to);
-    for (std::size_t n = from; n < from + 9600; ++n) {
-        sum += static_cast<double>(h.output[2][n]) * h.output[2][n];
-    }
-    CHECK(std::sqrt(sum / 9600.0) == doctest::Approx(0.1).epsilon(1e-4));
-}
-
-TEST_CASE("route test tone keeps 0.1 RMS without modulation through a mode crossfade") {
-    Harness h(
-        RouteFormat{kRate, kRate, 512, 2.0}, UpmixParams{},
-        [](std::uint64_t frame, Roles& roles) {
-            roles[0] = static_cast<float>(sineAt(frame, kToneHz));
-            roles[1] = static_cast<float>(sineAt(frame, 1500.0, 0.4));
-        },
-        true, kMask51);
-    const DeviceClock clock{kRate, 0.0, 512, 512, 0.0, 0.0};
-    ClockSim sim(clock, clock, 61);
-    std::size_t switchFrame = 0;
-    sim.runUntil(
-        1.0, [&](std::size_t frames, double t) { h.push(frames, t); },
-        [&](std::size_t frames, double t) {
-            if (sim.now() >= 0.3) {
-                h.route.setTestTone(2);
-            }
-            if (switchFrame == 0 && sim.now() >= 0.6) {
-                switchFrame = h.outputFrames;
-                h.route.setMode(RouteMode::Passthrough);
-            }
-            h.pull(frames, t);
-        });
-    REQUIRE(h.route.stats().modeSwitches == 1);
-    double lowest = 1.0;
-    double highest = 0.0;
-    for (std::size_t start = switchFrame - 9600; start + 480 <= switchFrame + 9600; start += 480) {
-        double sum = 0.0;
-        for (std::size_t n = start; n < start + 480; ++n) {
-            sum += static_cast<double>(h.output[2][n]) * h.output[2][n];
-        }
-        const double rms = std::sqrt(sum / 480.0);
-        lowest = std::min(lowest, rms);
-        highest = std::max(highest, rms);
-    }
-    MESSAGE("tone RMS per 10 ms window around the crossfade: " << lowest << " .. " << highest);
-    CHECK(std::fabs(lowest - 0.1) <= 1e-4);
-    CHECK(std::fabs(highest - 0.1) <= 1e-4);
-    for (std::size_t c : {0, 1, 3, 4, 5}) {
-        for (std::size_t n = switchFrame - 9600; n < switchFrame + 9600; ++n) {
-            REQUIRE(h.output[c][n] == 0.0f);
-        }
-    }
-}
-
 TEST_CASE("route with only Lb/Rb active detects 7.1 and folds them into Ls/Rs at 0.70710678") {
     Harness h(
         RouteFormat{kRate, kRate, 512, 2.0}, UpmixParams{},
@@ -581,12 +496,6 @@ TEST_CASE("route push and pull with 8 roles do not allocate through detector, cr
             }
             if (now >= 2.25 && now < 2.27) {
                 h.route.setMode(RouteMode::Passthrough);
-            }
-            if (now >= 2.6 && now < 2.62) {
-                h.route.setTestTone(static_cast<int>(now * 1000.0) % 6);
-            }
-            if (now >= 2.7 && now < 2.72) {
-                h.route.setTestTone(-1);
             }
             bool gap = false;
             if ((gaps == 0 && now >= 1.2) || (gaps == 1 && now >= 4.5)) {

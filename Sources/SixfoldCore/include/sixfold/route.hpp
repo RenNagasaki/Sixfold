@@ -9,7 +9,6 @@
 #include "sixfold/resampler.hpp"
 #include "sixfold/ring_buffer.hpp"
 #include "sixfold/seam_dip.hpp"
-#include "sixfold/test_tone.hpp"
 #include "sixfold/upmix.hpp"
 
 #include <array>
@@ -59,7 +58,7 @@ struct RouteStats {
 
 // Up to eight input roles joined to a 5.1 output across two clock domains: ring buffer, timestamp-corrected
 // fill estimate, drift-controlled resampler, upmix and passthrough with a crossfade, 7.1 fold, format
-// detector, input seam dip, output gap fade-in, test tone, meters and fades.
+// detector, input seam dip, output gap fade-in, meters and fades.
 // Threads: prepare and the control setters on one control thread, push on the input audio thread,
 // pull on the output audio thread. push and pull never allocate, lock, log or call into the OS.
 class Route {
@@ -94,7 +93,6 @@ public:
 
     // Control thread.
     void setParams(const UpmixParams& params);
-    void setTestTone(int channel);
     void setMode(RouteMode mode);
     void setDetectHold(float seconds);
     void requestStop();
@@ -150,7 +148,6 @@ private:
     InputFormatDetector detector_;
     Upmix upmix_;
     Passthrough passthrough_;
-    TestTone tone_;
     Fade fade_;
     Fade mix_;
     Fade gapFade_;
@@ -191,7 +188,6 @@ private:
     std::atomic<std::uint32_t> smallMask_{0};
     std::atomic<float> crossoverHz_{80.0f};
     std::atomic<float> lfeGainDb_{0.0f};
-    std::atomic<int> toneChannel_{TestTone::kOff};
     std::atomic<int> mode_{static_cast<int>(RouteMode::Auto)};
     std::atomic<bool> stopRequested_{false};
 

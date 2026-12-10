@@ -16,16 +16,24 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
 
 namespace sixfold::engine::test {
 
+inline std::string uidFor(DeviceId id) {
+    return "uid-" + std::to_string(id);
+}
+
+// The UID defaults to uidFor(id).
 inline DeviceDescription makeDevice(DeviceId id, std::vector<StreamDescription> inputStreams,
-                                    std::vector<StreamDescription> outputStreams, double nominalRate = 48000.0) {
+                                    std::vector<StreamDescription> outputStreams, double nominalRate = 48000.0,
+                                    std::string uid = {}) {
     DeviceDescription device;
     device.id = id;
+    device.uid = uid.empty() ? uidFor(id) : std::move(uid);
     device.alive = true;
     device.nominalRate = nominalRate;
     device.inputStreams = std::move(inputStreams);
@@ -69,15 +77,34 @@ private:
     std::vector<std::vector<float>> storage_;
 };
 
-enum class CallKind { Describe, BufferFrameSizeRange, CreateIOProc, DestroyIOProc, Start, Stop, AddListener, RemoveListener };
+enum class CallKind {
+    Describe,
+    BufferFrameSizeRange,
+    CreateIOProc,
+    DestroyIOProc,
+    Start,
+    Stop,
+    AddListener,
+    RemoveListener,
+    DeviceForUID
+};
 
 struct Call {
     CallKind kind;
     DeviceId device;
     std::uint64_t handle;
+    // Label of the dispatch queue the call ran on, empty outside a queue; not part of ==.
+    std::string queue = {};
 
-    bool operator==(const Call&) const = default;
+    bool operator==(const Call& other) const {
+        return kind == other.kind && device == other.device && handle == other.handle;
+    }
 };
+
+inline std::string currentQueueLabel() {
+    const char* label = dispatch_queue_get_label(DISPATCH_CURRENT_QUEUE_LABEL);
+    return label == nullptr ? std::string() : std::string(label);
+}
 
 class FakeBackend : public DeviceBackend {
 public:
@@ -94,14 +121,32 @@ public:
         }
     }
 
+    // A new id fires a device-list event; replacing an existing id does not.
     void setDevice(const DeviceDescription& device) {
         std::lock_guard lock(mutex_);
+        const bool added = devices_.count(device.id) == 0;
         devices_[device.id] = device;
+        if (added) {
+            fireDeviceListLocked();
+        }
     }
 
+    // Fires a device-list event. IOProcs of the device stay until destroyed, as in CoreAudio.
     void removeDevice(DeviceId id) {
         std::lock_guard lock(mutex_);
-        devices_.erase(id);
+        if (devices_.erase(id) != 0) {
+            fireDeviceListLocked();
+        }
+    }
+
+    void setInputStreams(DeviceId id, std::vector<StreamDescription> streams) {
+        std::lock_guard lock(mutex_);
+        devices_.at(id).inputStreams = std::move(streams);
+    }
+
+    void setOutputStreams(DeviceId id, std::vector<StreamDescription> streams) {
+        std::lock_guard lock(mutex_);
+        devices_.at(id).outputStreams = std::move(streams);
     }
 
     void setAlive(DeviceId id, bool alive) {
@@ -129,6 +174,11 @@ public:
         failStart_.insert(id);
     }
 
+    void clearFailStart(DeviceId id) {
+        std::lock_guard lock(mutex_);
+        failStart_.erase(id);
+    }
+
     void failAddListener(DeviceId id) {
         std::lock_guard lock(mutex_);
         failAddListener_.insert(id);
@@ -136,7 +186,7 @@ public:
 
     std::optional<DeviceDescription> describe(DeviceId id) override {
         std::lock_guard lock(mutex_);
-        calls_.push_back({CallKind::Describe, id, 0});
+        record(CallKind::Describe, id, 0);
         auto it = devices_.find(id);
         if (it == devices_.end()) {
             return std::nullopt;
@@ -144,9 +194,20 @@ public:
         return it->second;
     }
 
+    std::optional<DeviceId> deviceForUID(const std::string& uid) override {
+        std::lock_guard lock(mutex_);
+        record(CallKind::DeviceForUID, 0, 0);
+        for (const auto& [id, device] : devices_) {
+            if (device.uid == uid) {
+                return id;
+            }
+        }
+        return std::nullopt;
+    }
+
     std::optional<BufferFrameSizeRange> bufferFrameSizeRange(DeviceId id) override {
         std::lock_guard lock(mutex_);
-        calls_.push_back({CallKind::BufferFrameSizeRange, id, 0});
+        record(CallKind::BufferFrameSizeRange, id, 0);
         if (devices_.count(id) == 0) {
             return std::nullopt;
         }
@@ -156,7 +217,7 @@ public:
 
     std::optional<IOProcHandle> createIOProc(DeviceId id, IOProcCallback callback, void* ctx) override {
         std::lock_guard lock(mutex_);
-        calls_.push_back({CallKind::CreateIOProc, id, 0});
+        record(CallKind::CreateIOProc, id, 0);
         if (devices_.count(id) == 0 || failCreate_.count(id) != 0 || callback == nullptr) {
             return std::nullopt;
         }
@@ -206,8 +267,9 @@ public:
     std::optional<ListenerToken> addListener(DeviceId id, PropertyKind kind, dispatch_queue_t queue,
                                              PropertyListener callback, void* ctx) override {
         std::lock_guard lock(mutex_);
-        calls_.push_back({CallKind::AddListener, id, 0});
-        if (devices_.count(id) == 0 || failAddListener_.count(id) != 0 || queue == nullptr || callback == nullptr) {
+        record(CallKind::AddListener, id, 0);
+        if (devices_.count(id) == 0 || failAddListener_.count(id) != 0 || queue == nullptr || callback == nullptr ||
+            kind == PropertyKind::DeviceList) {
             return std::nullopt;
         }
         const ListenerToken token = nextToken_++;
@@ -217,12 +279,26 @@ public:
         return token;
     }
 
+    std::optional<ListenerToken> addDeviceListListener(dispatch_queue_t queue, PropertyListener callback,
+                                                       void* ctx) override {
+        std::lock_guard lock(mutex_);
+        record(CallKind::AddListener, 0, 0);
+        if (queue == nullptr || callback == nullptr) {
+            return std::nullopt;
+        }
+        const ListenerToken token = nextToken_++;
+        dispatch_retain(queue);
+        listeners_[token] = Listener{0, PropertyKind::DeviceList, queue, callback, ctx};
+        calls_.back().handle = token;
+        return token;
+    }
+
     void removeListener(ListenerToken token) override {
         std::function<void(ListenerToken)> hook;
         {
             std::lock_guard lock(mutex_);
             auto it = listeners_.find(token);
-            calls_.push_back({CallKind::RemoveListener, it == listeners_.end() ? 0 : it->second.device, token});
+            record(CallKind::RemoveListener, it == listeners_.end() ? 0 : it->second.device, token);
             hook = beforeRemoveListener_;
         }
         if (hook) {
@@ -247,7 +323,7 @@ public:
         std::lock_guard lock(mutex_);
         std::size_t queued = 0;
         for (auto& [token, listener] : listeners_) {
-            if (listener.device == id && listener.kind == kind) {
+            if (listener.device == id && listener.kind == kind && kind != PropertyKind::DeviceList) {
                 queueLocked(listener);
                 ++queued;
             }
@@ -342,6 +418,23 @@ public:
         return count;
     }
 
+    std::size_t fireDeviceList() {
+        std::lock_guard lock(mutex_);
+        return fireDeviceListLocked();
+    }
+
+    // The IOProcs of a device whose callback is (or, with matching = false, is not) the given one.
+    std::vector<IOProcHandle> ioProcs(DeviceId id, IOProcCallback callback, bool matching = true) const {
+        std::lock_guard lock(mutex_);
+        std::vector<IOProcHandle> handles;
+        for (const auto& [handle, proc] : procs_) {
+            if (proc->device == id && (proc->callback == callback) == matching) {
+                handles.push_back(handle);
+            }
+        }
+        return handles;
+    }
+
     std::vector<IOProcHandle> ioProcs(DeviceId id) const {
         std::lock_guard lock(mutex_);
         std::vector<IOProcHandle> handles;
@@ -383,9 +476,15 @@ public:
         return tokens;
     }
 
+    // Device listeners only; the engine's device-list listener is not counted.
     std::size_t listenerCount() const {
         std::lock_guard lock(mutex_);
-        return listeners_.size();
+        return listenerCountLocked();
+    }
+
+    std::size_t deviceListListenerCount() const {
+        std::lock_guard lock(mutex_);
+        return listeners_.size() - listenerCountLocked();
     }
 
 private:
@@ -437,6 +536,29 @@ private:
         }
     }
 
+    std::size_t listenerCountLocked() const {
+        std::size_t count = 0;
+        for (const auto& [token, listener] : listeners_) {
+            count += listener.kind == PropertyKind::DeviceList ? 0 : 1;
+        }
+        return count;
+    }
+
+    std::size_t fireDeviceListLocked() {
+        std::size_t queued = 0;
+        for (auto& [token, listener] : listeners_) {
+            if (listener.kind == PropertyKind::DeviceList) {
+                queueLocked(listener);
+                ++queued;
+            }
+        }
+        return queued;
+    }
+
+    void record(CallKind kind, DeviceId device, std::uint64_t handle) {
+        calls_.push_back({kind, device, handle, currentQueueLabel()});
+    }
+
     void joinLocked() {
         for (std::thread& thread : threads_) {
             thread.join();
@@ -447,7 +569,7 @@ private:
     std::shared_ptr<Proc> takeProc(IOProcHandle handle, CallKind kind, bool erase) {
         std::lock_guard lock(mutex_);
         auto it = procs_.find(handle);
-        calls_.push_back({kind, it == procs_.end() ? 0 : it->second->device, handle});
+        record(kind, it == procs_.end() ? 0 : it->second->device, handle);
         if (it == procs_.end()) {
             return nullptr;
         }

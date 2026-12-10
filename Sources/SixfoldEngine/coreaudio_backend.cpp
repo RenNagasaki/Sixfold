@@ -3,7 +3,10 @@
 #include <Block.h>
 #include <CoreAudio/HostTime.h>
 
+#include <CoreFoundation/CoreFoundation.h>
+
 #include <cmath>
+#include <string>
 
 namespace sixfold::engine {
 
@@ -48,6 +51,24 @@ std::optional<std::vector<StreamDescription>> streams(AudioObjectID device, Audi
         description.channelsPerFrame = format.mChannelsPerFrame;
         result.push_back(description);
     }
+    return result;
+}
+
+std::optional<std::string> deviceUID(AudioObjectID device) {
+    CFStringRef uid = nullptr;
+    const AudioObjectPropertyAddress where = address(kAudioDevicePropertyDeviceUID);
+    UInt32 size = sizeof(uid);
+    if (AudioObjectGetPropertyData(device, &where, 0, nullptr, &size, &uid) != noErr || uid == nullptr) {
+        return std::nullopt;
+    }
+    const CFIndex length = CFStringGetMaximumSizeForEncoding(CFStringGetLength(uid), kCFStringEncodingUTF8) + 1;
+    std::string result(static_cast<std::size_t>(length), '\0');
+    const bool converted = CFStringGetCString(uid, result.data(), length, kCFStringEncodingUTF8);
+    CFRelease(uid);
+    if (!converted) {
+        return std::nullopt;
+    }
+    result.resize(std::char_traits<char>::length(result.c_str()));
     return result;
 }
 
@@ -99,6 +120,10 @@ std::optional<DeviceDescription> CoreAudioBackend::describe(DeviceId id) {
         !readProperty(id, address(kAudioDevicePropertyNominalSampleRate), rate)) {
         return std::nullopt;
     }
+    std::optional<std::string> uid = deviceUID(id);
+    if (!uid) {
+        return std::nullopt;
+    }
     auto inputs = streams(id, kAudioObjectPropertyScopeInput);
     auto outputs = streams(id, kAudioObjectPropertyScopeOutput);
     if (!inputs || !outputs) {
@@ -106,10 +131,28 @@ std::optional<DeviceDescription> CoreAudioBackend::describe(DeviceId id) {
     }
     DeviceDescription device;
     device.id = id;
+    device.uid = std::move(*uid);
     device.alive = alive != 0;
     device.nominalRate = rate;
     device.inputStreams = std::move(*inputs);
     device.outputStreams = std::move(*outputs);
+    return device;
+}
+
+std::optional<DeviceId> CoreAudioBackend::deviceForUID(const std::string& uid) {
+    CFStringRef string = CFStringCreateWithCString(kCFAllocatorDefault, uid.c_str(), kCFStringEncodingUTF8);
+    if (string == nullptr) {
+        return std::nullopt;
+    }
+    const AudioObjectPropertyAddress where = address(kAudioHardwarePropertyTranslateUIDToDevice);
+    AudioObjectID device = kAudioObjectUnknown;
+    UInt32 size = sizeof(device);
+    const OSStatus status =
+        AudioObjectGetPropertyData(kAudioObjectSystemObject, &where, sizeof(string), &string, &size, &device);
+    CFRelease(string);
+    if (status != noErr || device == kAudioObjectUnknown) {
+        return std::nullopt;
+    }
     return device;
 }
 
@@ -203,6 +246,8 @@ std::vector<CoreAudioBackend::Registration> CoreAudioBackend::registrationsFor(D
                 {id, address(kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput)},
                 {id, address(kAudioDevicePropertyStreamConfiguration, kAudioObjectPropertyScopeInput)},
                 {id, address(kAudioDevicePropertyStreamConfiguration, kAudioObjectPropertyScopeOutput)}};
+    case PropertyKind::DeviceList:
+        return {{kAudioObjectSystemObject, address(kAudioHardwarePropertyDevices)}};
     case PropertyKind::StreamFormat: {
         std::vector<Registration> result;
         for (AudioObjectPropertyScope scope : {kAudioObjectPropertyScopeInput, kAudioObjectPropertyScopeOutput}) {
@@ -229,14 +274,25 @@ void CoreAudioBackend::unregister(Listener& listener, std::size_t count) {
 
 std::optional<ListenerToken> CoreAudioBackend::addListener(DeviceId id, PropertyKind kind, dispatch_queue_t queue,
                                                            PropertyListener callback, void* ctx) {
-    if (queue == nullptr || callback == nullptr) {
+    if (kind == PropertyKind::DeviceList) {
+        return std::nullopt;
+    }
+    return add(registrationsFor(id, kind), kind, queue, callback, ctx);
+}
+
+std::optional<ListenerToken> CoreAudioBackend::addDeviceListListener(dispatch_queue_t queue, PropertyListener callback,
+                                                                     void* ctx) {
+    return add(registrationsFor(kAudioObjectSystemObject, PropertyKind::DeviceList), PropertyKind::DeviceList, queue,
+               callback, ctx);
+}
+
+std::optional<ListenerToken> CoreAudioBackend::add(std::vector<Registration> registrations, PropertyKind kind,
+                                                   dispatch_queue_t queue, PropertyListener callback, void* ctx) {
+    if (queue == nullptr || callback == nullptr || registrations.empty()) {
         return std::nullopt;
     }
     Listener listener;
-    listener.registrations = registrationsFor(id, kind);
-    if (listener.registrations.empty()) {
-        return std::nullopt;
-    }
+    listener.registrations = std::move(registrations);
     listener.queue = queue;
     dispatch_retain(queue);
     listener.block = Block_copy(^(UInt32, const AudioObjectPropertyAddress*) {

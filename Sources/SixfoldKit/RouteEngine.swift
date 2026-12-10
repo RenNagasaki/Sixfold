@@ -1,16 +1,30 @@
 import SixfoldEngine
 
+/// Engine handle of one enable session of a route; a new id on every `addRoute`.
+public struct RouteID: Hashable, Sendable, CustomStringConvertible {
+    public let rawValue: UInt32
+
+    public init(rawValue: UInt32) {
+        self.rawValue = rawValue
+    }
+
+    public var description: String { String(rawValue) }
+}
+
 @MainActor
 public protocol RouteEngine: AnyObject {
-    func start(_ config: RouteConfig) throws(EngineError)
-    func stop() throws(EngineError)
-    func setIntensity(_ intensity: Float) throws(EngineError)
-    func setBassManagement(smallSpeakers: SpeakerMask, crossoverHz: Float, lfeGainDb: Float) throws(EngineError)
-    func setTestTone(_ channel: OutputChannel?) throws(EngineError)
-    func setMode(_ mode: RouteMode) throws(EngineError)
-    func setDetectHold(_ seconds: Float) throws(EngineError)
-    func stats() throws(EngineError) -> RouteStats
-    func meters() throws(EngineError) -> RouteMeters
+    /// The engine owns the route from here on: it waits for absent devices and restarts it by itself.
+    func addRoute(_ config: RouteConfig, inputUID: String, outputUID: String) throws(EngineError) -> RouteID
+    func removeRoute(_ route: RouteID) throws(EngineError)
+    func setIntensity(_ intensity: Float, for route: RouteID) throws(EngineError)
+    func setMode(_ mode: RouteMode, for route: RouteID) throws(EngineError)
+    func setDetectHold(_ seconds: Float, for route: RouteID) throws(EngineError)
+    func setBassManagement(outputUID: String, smallSpeakers: SpeakerMask, crossoverHz: Float, lfeGainDb: Float) throws(EngineError)
+    func setTestTone(outputUID: String, _ channel: OutputChannel?) throws(EngineError)
+    func routeStats(_ route: RouteID) throws(EngineError) -> RouteStats
+    func routeMeters(_ route: RouteID) throws(EngineError) -> RouteMeters
+    func outputStats(outputUID: String) throws(EngineError) -> OutputStats
+    func outputMeters(outputUID: String) throws(EngineError) -> OutputMeters
 }
 
 @MainActor
@@ -29,44 +43,58 @@ public final class CoreRouteEngine: RouteEngine {
         sf_engine_destroy(handle)
     }
 
-    public func start(_ config: RouteConfig) throws(EngineError) {
+    public func addRoute(_ config: RouteConfig, inputUID: String, outputUID: String) throws(EngineError) -> RouteID {
         var c = config.cValue
-        try EngineError.check(sf_engine_start(handle, &c))
+        var id: SfRouteId = 0
+        try EngineError.check(sf_engine_add_route(handle, &c, inputUID, outputUID, &id))
+        return RouteID(rawValue: id)
     }
 
-    public func stop() throws(EngineError) {
-        try EngineError.check(sf_engine_stop(handle))
+    public func removeRoute(_ route: RouteID) throws(EngineError) {
+        try EngineError.check(sf_engine_remove_route(handle, route.rawValue))
     }
 
-    public func setIntensity(_ intensity: Float) throws(EngineError) {
-        try EngineError.check(sf_engine_set_intensity(handle, intensity))
+    public func setIntensity(_ intensity: Float, for route: RouteID) throws(EngineError) {
+        try EngineError.check(sf_engine_set_route_intensity(handle, route.rawValue, intensity))
     }
 
-    public func setBassManagement(smallSpeakers: SpeakerMask, crossoverHz: Float, lfeGainDb: Float) throws(EngineError) {
-        try EngineError.check(sf_engine_set_bass_management(handle, smallSpeakers.rawValue, crossoverHz, lfeGainDb))
+    public func setMode(_ mode: RouteMode, for route: RouteID) throws(EngineError) {
+        try EngineError.check(sf_engine_set_route_mode(handle, route.rawValue, mode.rawValue))
     }
 
-    public func setTestTone(_ channel: OutputChannel?) throws(EngineError) {
-        try EngineError.check(sf_engine_set_test_tone(handle, Int32(channel?.rawValue ?? -1)))
+    public func setDetectHold(_ seconds: Float, for route: RouteID) throws(EngineError) {
+        try EngineError.check(sf_engine_set_route_detect_hold(handle, route.rawValue, seconds))
     }
 
-    public func setMode(_ mode: RouteMode) throws(EngineError) {
-        try EngineError.check(sf_engine_set_mode(handle, mode.rawValue))
+    public func setBassManagement(outputUID: String, smallSpeakers: SpeakerMask, crossoverHz: Float, lfeGainDb: Float) throws(EngineError) {
+        try EngineError.check(sf_engine_set_output_bass_management(handle, outputUID, smallSpeakers.rawValue, crossoverHz, lfeGainDb))
     }
 
-    public func setDetectHold(_ seconds: Float) throws(EngineError) {
-        try EngineError.check(sf_engine_set_detect_hold(handle, seconds))
+    public func setTestTone(outputUID: String, _ channel: OutputChannel?) throws(EngineError) {
+        try EngineError.check(sf_engine_set_output_test_tone(handle, outputUID, Int32(channel?.rawValue ?? -1)))
     }
 
-    public func stats() throws(EngineError) -> RouteStats {
+    public func routeStats(_ route: RouteID) throws(EngineError) -> RouteStats {
         var stats = SfStats()
-        try EngineError.check(sf_engine_get_stats(handle, &stats))
+        try EngineError.check(sf_engine_get_route_stats(handle, route.rawValue, &stats))
         return RouteStats(stats)
     }
 
-    public func meters() throws(EngineError) -> RouteMeters {
+    public func routeMeters(_ route: RouteID) throws(EngineError) -> RouteMeters {
         var meters = SfMeters()
-        try EngineError.check(sf_engine_get_meters(handle, &meters))
+        try EngineError.check(sf_engine_get_route_meters(handle, route.rawValue, &meters))
         return RouteMeters(meters)
+    }
+
+    public func outputStats(outputUID: String) throws(EngineError) -> OutputStats {
+        var stats = SfOutputStats()
+        try EngineError.check(sf_engine_get_output_stats(handle, outputUID, &stats))
+        return OutputStats(stats)
+    }
+
+    public func outputMeters(outputUID: String) throws(EngineError) -> OutputMeters {
+        var meters = SfOutputMeters()
+        try EngineError.check(sf_engine_get_output_meters(handle, outputUID, &meters))
+        return OutputMeters(meters)
     }
 }
