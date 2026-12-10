@@ -105,7 +105,7 @@ lists devices, `RouteSettingsStore` persists settings per device UID, `CsvSoakLo
 | Resampler | `Sources/SixfoldCore/resampler.cpp` |
 | Drift control | `Sources/SixfoldCore/drift_controller.cpp`, `Sources/SixfoldCore/fill_estimator.cpp` |
 | Upmix and bass management | `Sources/SixfoldCore/upmix.cpp`, `Sources/SixfoldCore/crossover.cpp` |
-| Format detection, passthrough, seam dip | `Sources/SixfoldCore/input_format_detector.cpp`, `passthrough.cpp`, `seam_dip.cpp` |
+| Format detection, passthrough, seam dip | `Sources/SixfoldCore/input_format_detector.cpp`, `Sources/SixfoldCore/passthrough.cpp`, `Sources/SixfoldCore/seam_dip.cpp` |
 | Input map, mode and hold per input UID | `Sources/SixfoldKit/RouteTypes.swift`, `Sources/SixfoldKit/RouteSettingsStore.swift` |
 | Engine life cycle, listeners, discontinuity counters | `Sources/SixfoldEngine/engine.cpp` |
 | CoreAudio access | `Sources/SixfoldEngine/coreaudio_backend.cpp` |
