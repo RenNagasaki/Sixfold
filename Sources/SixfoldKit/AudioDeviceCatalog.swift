@@ -55,11 +55,7 @@ public final class CoreAudioDeviceCatalog: AudioDeviceCatalog {
     }
 
     public init() {
-        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            MainActor.assumeIsolated {
-                self?.scheduleReload()
-            }
-        }
+        let block = reloadListener()
         var address = Self.devicesAddress
         let status = AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, .main, block)
         if status == noErr {
@@ -88,6 +84,14 @@ public final class CoreAudioDeviceCatalog: AudioDeviceCatalog {
             }
         }
         return stream
+    }
+
+    private func reloadListener() -> AudioObjectPropertyListenerBlock {
+        { [weak self] _, _ in
+            MainActor.assumeIsolated {
+                self?.scheduleReload()
+            }
+        }
     }
 
     /// A burst of property changes (a new device configuring itself) gives one reload.
@@ -121,11 +125,7 @@ public final class CoreAudioDeviceCatalog: AudioDeviceCatalog {
             watchedDevices[id] = nil
         }
         for id in ids where watchedDevices[id] == nil {
-            let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-                MainActor.assumeIsolated {
-                    self?.scheduleReload()
-                }
-            }
+            let block = reloadListener()
             for var address in Self.deviceAddresses {
                 AudioObjectAddPropertyListenerBlock(id, &address, .main, block)
             }
