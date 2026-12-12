@@ -33,7 +33,7 @@ portal derives progress and status from the checkboxes.
 
 ## M3.5: Per-app sources
 
-- [x] Pick running apps (one or several) as route input via CoreAudio process taps and a private aggregate device
+- [x] Pick a running app (one per route) as route input via CoreAudio process taps and a private aggregate device
 - [x] Per route: mute the app's original output or let it play on
 - [x] Permission flow for "System Audio Recording" (NSAudioCaptureUsageDescription), en + de
 - [x] App sources survive the app quitting and relaunching, like devices since M3
