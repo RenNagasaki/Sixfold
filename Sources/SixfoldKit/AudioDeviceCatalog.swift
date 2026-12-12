@@ -19,6 +19,17 @@ public struct AudioDevice: Equatable, Sendable, Identifiable {
     }
 }
 
+public enum DeviceListFilter {
+    /// Drops Sixfold's private tap aggregates (route and probe UIDs) and devices without a UID. Applied before any
+    /// listener is attached: a main-queue listener on a tap aggregate breaks the next tap creation (spike).
+    public static func excludingOwnAggregates<Item>(_ items: [Item], uid: (Item) -> String?) -> [Item] {
+        items.filter { item in
+            guard let uid = uid(item) else { return false }
+            return !uid.hasPrefix(TapAggregateUID.prefix)
+        }
+    }
+}
+
 @MainActor
 public protocol AudioDeviceCatalog: AnyObject {
     var devices: [AudioDevice] { get }
@@ -108,7 +119,7 @@ public final class CoreAudioDeviceCatalog: AudioDeviceCatalog {
     }
 
     private func reload() {
-        let ids = Self.readDeviceIDs()
+        let ids = DeviceListFilter.excludingOwnAggregates(Self.readDeviceIDs()) { Self.stringProperty($0, kAudioDevicePropertyDeviceUID) }
         watch(ids)
         let list = ids.compactMap(Self.readDevice).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         guard list != devices else { return }

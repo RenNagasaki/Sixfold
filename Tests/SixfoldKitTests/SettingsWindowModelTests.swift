@@ -245,6 +245,7 @@ import Testing
             $0.outputGapFades = 2
             $0.restarts = 4
             $0.lastInterruption = .formatChanged
+            $0.inputSignalCycles = 4321
         }
 
         harness.tick(seconds: 1)
@@ -253,15 +254,17 @@ import Testing
         #expect(window.routeCounters.map(\.value) == [
             "Running", "10.0 / 20.0 ms", "-2.5 ppm", "1.000012", "1234567", "2", "0", "3 / 4", "12.3 ms",
             "2 (last +512.0 frames at 3725.5 s)", "1 (last -256.0 frames at 12.3 s)", "3", "12", "1", "2", "4",
-            "sample rate or format changed", "-",
+            "sample rate or format changed", "-", "4321",
         ])
-        #expect(window.routeCounters.suffix(3).map(\.label) == ["Automatic restarts", "Last interruption", "Last start error"])
+        #expect(window.routeCounters.suffix(4).map(\.label) == [
+            "Automatic restarts", "Last interruption", "Last start error", "Input cycles with signal",
+        ])
         #expect(german.routeCounters.map(\.label) == [
             "Zustand", "F\u{00FC}llstand / Ziel", "Drift", "Verh\u{00E4}ltnis", "Unterl\u{00E4}ufe", "\u{00DC}berl\u{00E4}ufe",
             "Verworfene \u{00DC}bersch\u{00FC}sse", "\u{00DC}berlastungen ein / aus", "Interne Latenz",
             "L\u{00FC}cken Eingang", "L\u{00FC}cken Ausgang", "Moduswechsel", "Gegl\u{00E4}ttete Eingangsn\u{00E4}hte",
             "\u{00DC}bersprungene Eingangsn\u{00E4}hte", "Einblendungen nach Ausgangsl\u{00FC}cken", "Automatische Neustarts",
-            "Letzte Unterbrechung", "Letzter Startfehler",
+            "Letzte Unterbrechung", "Letzter Startfehler", "Eingangszyklen mit Signal",
         ])
         #expect(german.routeCounters[1].value == "10,0 / 20,0 ms")
         #expect(german.routeCounters[16].value == "Abtastrate oder Format ge\u{00E4}ndert")

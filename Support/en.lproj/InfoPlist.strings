@@ -1,1 +1,2 @@
 "NSMicrophoneUsageDescription" = "Sixfold reads the audio of the selected input device to upmix it to 5.1.";
+"NSAudioCaptureUsageDescription" = "Sixfold captures the audio of the apps you route to upmix it to 5.1.";

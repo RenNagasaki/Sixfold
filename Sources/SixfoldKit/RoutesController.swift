@@ -7,13 +7,32 @@ public enum MeterTarget: Hashable, Sendable {
     case output(String)
 }
 
+/// A route's input: an audio device or one app (captured through a process tap).
+public enum RouteSource: Equatable, Sendable {
+    case device(uid: String)
+    case app(bundleID: String, name: String)
+}
+
 /// Owns the route list and the engine routes of every enabled route. The engine restarts routes by itself;
-/// the controller only adds, removes, configures and polls them.
+/// the controller only adds, removes, configures and polls them. App routes additionally own a process tap: every
+/// tap change runs on the route's operation chain (one operation at a time per route, other routes independent).
 @Observable
 @MainActor
 public final class RoutesController {
     public static let statsInterval: TimeInterval = 1
     public static let meterInterval: TimeInterval = 0.05
+    /// Retry of a missing tap aggregate while the app has processes; no back-off.
+    public static let tapRetryInterval: TimeInterval = 2
+    /// Running output without any signal for this long shows the audio capture hint (first data after 21-44 ms).
+    public static let captureHintDelay: TimeInterval = 3
+    /// While the capture hint shows, the tap is rebuilt this often: a tap built while denied stays silent.
+    public static let captureRebuildInterval: TimeInterval = 5
+    public static var systemSupportsAppRoutes: Bool {
+        if #available(macOS 14.4, *) { return true }
+        return false
+    }
+    // Absorbs the binary rounding of clock arithmetic at the 3 s and 5 s boundaries.
+    private static let timeTolerance: TimeInterval = 1e-6
 
     public private(set) var settings: SixfoldSettings
     public private(set) var devices: [AudioDevice] = []
@@ -30,6 +49,18 @@ public final class RoutesController {
     public private(set) var inputMeters = RoutesController.silent(InputRole.allCases.count)
     public private(set) var routeOutputMeters = RoutesController.silent(OutputChannel.allCases.count)
     public private(set) var outputMeters = RoutesController.silent(OutputChannel.allCases.count)
+    /// Running apps with audio processes, as the process catalog last reported them.
+    public private(set) var audioApps: [AudioApp] = []
+    /// False below macOS 14.4: app routes cannot be enabled there.
+    public let appRoutesSupported: Bool
+    /// Enabled app routes whose app runs no output while the engine gets no callbacks.
+    public private(set) var pausedAppRoutes: Set<RouteKey> = []
+    /// Enabled app routes showing the audio capture hint; their taps keep the app playing meanwhile.
+    public private(set) var captureMissingRoutes: Set<RouteKey> = []
+    // The catalog can still list an app whose last build found its process gone.
+    private var processGoneRoutes: Set<RouteKey> = []
+    // Tap manager state is not observable; reading this makes views follow tap changes and the probe.
+    private var tapRevision = 0
 
     @ObservationIgnored private var inputHolds: [PeakHold] = []
     @ObservationIgnored private var routeOutputHolds: [PeakHold] = []
@@ -43,6 +74,27 @@ public final class RoutesController {
     @ObservationIgnored private let meterScheduler: RepeatingScheduler
     @ObservationIgnored private let clock: WallClock
     @ObservationIgnored private let activity: ActivityGuard
+    @ObservationIgnored private let appCatalog: AppProcessCatalog
+    @ObservationIgnored private let tapManager: ProcessTapManager
+    @ObservationIgnored private let retryScheduler: RepeatingScheduler
+    @ObservationIgnored private var chainTails: [RouteKey: Task<Void, Never>] = [:]
+    @ObservationIgnored private var chainDepths: [RouteKey: Int] = [:]
+    @ObservationIgnored private var observers: [Task<Void, Never>] = []
+    @ObservationIgnored private var started = false
+    @ObservationIgnored private var seenProbeState: CaptureProbeState?
+    /// The input map the engine route of each enabled app route has, so a build only sets a changed map.
+    @ObservationIgnored private var engineInputMaps: [RouteKey: InputChannelMap] = [:]
+    @ObservationIgnored private var captureTracks: [RouteKey: CaptureTrack] = [:]
+    @ObservationIgnored private var outputSince: [RouteKey: Date] = [:]
+
+    /// Audio capture heuristic of one enabled app route with a built tap.
+    private struct CaptureTrack {
+        var builtAt: Date
+        var signalCycles: UInt64
+        var signalSeen = false
+        var hintAt: Date?
+        var lastCaptureRebuild: Date?
+    }
 
     public init(
         engine: RouteEngine,
@@ -53,7 +105,11 @@ public final class RoutesController {
         statsScheduler: RepeatingScheduler,
         meterScheduler: RepeatingScheduler,
         clock: WallClock,
-        activity: ActivityGuard
+        activity: ActivityGuard,
+        appCatalog: AppProcessCatalog,
+        tapManager: ProcessTapManager,
+        retryScheduler: RepeatingScheduler,
+        appRoutesSupported: Bool = RoutesController.systemSupportsAppRoutes
     ) {
         self.engine = engine
         self.catalog = catalog
@@ -64,9 +120,44 @@ public final class RoutesController {
         self.meterScheduler = meterScheduler
         self.clock = clock
         self.activity = activity
+        self.appCatalog = appCatalog
+        self.tapManager = tapManager
+        self.retryScheduler = retryScheduler
+        self.appRoutesSupported = appRoutesSupported
         settings = store.load()
+        audioApps = appCatalog.apps
         resetHolds()
         refreshDevices(catalog.devices)
+        for route in settings.routes {
+            register(route.key)
+        }
+    }
+
+    /// Starts the launch capture probe and the observation of tap events and the app list. Call once.
+    public func start() {
+        guard !started else { return }
+        started = true
+        if let probe = tapManager.startCaptureProbe() {
+            observers.append(Task { [weak self] in
+                await probe.value
+                self?.noteProbeState()
+                self?.updateRetryTimer()
+            })
+        }
+        let events = tapManager.events
+        let changes = appCatalog.changes
+        observers.append(Task { [weak self] in
+            for await event in events {
+                self?.handle(event)
+            }
+        })
+        observers.append(Task { [weak self] in
+            for await list in changes {
+                self?.appsChanged(list)
+            }
+        })
+        noteProbeState()
+        updateRetryTimer()
     }
 
     // MARK: Queries
@@ -133,19 +224,98 @@ public final class RoutesController {
         return nil
     }
 
-    /// The device name to show, falling back to the UID.
+    /// The device name to show, falling back to the UID; an app input falls back to its bundle id.
     public func displayName(uid: String) -> String {
-        deviceName(uid: uid) ?? uid
+        deviceName(uid: uid) ?? RouteKey.appBundleID(inputUID: uid) ?? uid
     }
 
-    /// The stored map, or the default map of the input device as it is now.
+    /// Device routes: the stored map, or the default map of the input device as it is now. App routes: the map the
+    /// next tap build uses, L/R while the app is absent.
     public func inputMap(for key: RouteKey) -> InputChannelMap {
-        preferences(for: key).resolvedInputMap(inputChannels: inputDevice(uid: key.inputUID)?.inputChannels)
+        if key.isApp {
+            _ = tapRevision
+            return tapManager.plannedInputMap(for: key) ?? .defaultMap(inputChannels: 2)
+        }
+        return preferences(for: key).resolvedInputMap(inputChannels: inputDevice(uid: key.inputUID)?.inputChannels)
     }
 
-    /// Nil while the input device is absent; that case has its own hint.
+    /// Nil while the input device is absent; that case has its own hint. Nil for app routes.
     public func inputMapProblem(for key: RouteKey) -> InputMapProblem? {
-        inputDevice(uid: key.inputUID).flatMap { inputMap(for: key).problem(inputChannels: $0.inputChannels) }
+        guard !key.isApp else { return nil }
+        return inputDevice(uid: key.inputUID).flatMap { inputMap(for: key).problem(inputChannels: $0.inputChannels) }
+    }
+
+    // MARK: App routes
+
+    /// Running audio apps for the picker: playing ones first, then by name.
+    public var pickableApps: [AudioApp] {
+        audioApps.sorted { first, second in
+            if first.isRunningOutput != second.isRunningOutput {
+                return first.isRunningOutput
+            }
+            return first.name.localizedStandardCompare(second.name) == .orderedAscending
+        }
+    }
+
+    public func runningApp(bundleID: String) -> AudioApp? {
+        audioApps.first { $0.bundleID == bundleID && !$0.processObjectIDs.isEmpty }
+    }
+
+    public var captureProbe: CaptureProbeState {
+        _ = tapRevision
+        return tapManager.captureProbe
+    }
+
+    /// The tap of an app route while one exists.
+    public func tapInfo(for key: RouteKey) -> TapInfo? {
+        _ = tapRevision
+        guard case .tapping(let info) = tapManager.state(for: key) else { return nil }
+        return info
+    }
+
+    /// The device the app is (or would be) captured on: the tap's device, else the app's output devices by the
+    /// tapped device rule; nil while unknown.
+    public func tappedDeviceUID(for key: RouteKey) -> String? {
+        if let info = tapInfo(for: key) {
+            return info.deviceUID
+        }
+        guard let bundleID = key.appBundleID, let app = runningApp(bundleID: bundleID) else { return nil }
+        return TappedDeviceRule.choose(current: nil, running: app.outputDeviceUIDs, defaultOutput: nil)
+    }
+
+    /// `.keepPlaying` while the tapped device is the route's output: the app is heard twice. Only a warning.
+    public func hasDoublePlayback(_ key: RouteKey) -> Bool {
+        guard key.isApp, preferences(for: key).appOutput == .keepPlaying else { return false }
+        return tappedDeviceUID(for: key) == key.outputUID
+    }
+
+    /// A `.keepPlaying` route whose app another enabled route taps with `.muteWhileRouted` (any muting tap mutes it).
+    public func isMutedByOtherRoute(_ key: RouteKey) -> Bool {
+        guard let bundleID = key.appBundleID, preferences(for: key).appOutput == .keepPlaying else { return false }
+        return enabledKeys.contains { other in
+            other != key && other.appBundleID == bundleID && preferences(for: other).appOutput == .muteWhileRouted
+        }
+    }
+
+    /// Why an enabled app route does not play yet: audio capture permission > app absent > (engine waits for a
+    /// device or format) > app paused. Nil for device routes and disabled routes.
+    public func appWait(for key: RouteKey) -> AppRouteWait? {
+        _ = tapRevision
+        guard let bundleID = key.appBundleID, isEnabled(key) else { return nil }
+        let tapping = tapInfo(for: key) != nil
+        if !tapping, tapManager.captureProbe == .pending || tapManager.captureProbe == .needsProbe {
+            return .capturePermission
+        }
+        let name = displayName(uid: key.inputUID)
+        if !tapping,
+           runningApp(bundleID: bundleID) == nil || tapManager.state(for: key) == .appAbsent || processGoneRoutes.contains(key) {
+            return .app(name)
+        }
+        let state = stats(for: key).state
+        if state == .waitingDevice || state == .waitingFormat {
+            return nil
+        }
+        return pausedAppRoutes.contains(key) ? .appToPlay(name) : nil
     }
 
     /// Device channels a same-device route both reads and writes, sorted; empty for two devices.
@@ -161,8 +331,17 @@ public final class RoutesController {
         outputDevice(uid: uid).flatMap { outputPreferences(for: uid).outputMap.problem(outputChannels: $0.outputChannels) }
     }
 
-    /// Why a disabled route cannot be enabled right now, nil when it can.
+    /// Why a disabled route cannot be enabled right now, nil when it can. While a capture probe runs, its prompt may
+    /// be open, and the HAL then blocks starting any device of this process, device routes included.
     public func enableBlocker(for key: RouteKey) -> StatusMessage? {
+        if key.isApp {
+            guard appRoutesSupported else { return .appRoutesUnavailable }
+            guard outputDevice(uid: key.outputUID) != nil else { return .deviceUnavailable }
+            if let problem = outputMapProblem(for: key.outputUID) { return .outputMap(problem) }
+            if captureProbe == .pending { return .capturePermissionPending }
+            return nil
+        }
+        if captureProbe == .pending { return .capturePermissionPending }
         guard inputDevice(uid: key.inputUID) != nil, outputDevice(uid: key.outputUID) != nil else { return .deviceUnavailable }
         if let problem = inputMapProblem(for: key) { return .inputMap(problem) }
         if let problem = outputMapProblem(for: key.outputUID) { return .outputMap(problem) }
@@ -196,8 +375,10 @@ public final class RoutesController {
     public func enable(_ key: RouteKey) async {
         guard settings.route(key) != nil, !isEnabled(key) else { return }
         routeMessages[key] = nil
-        guard await permissionGranted(for: key) else { return }
-        guard settings.route(key) != nil, !isEnabled(key) else { return }
+        if !key.isApp {
+            guard await permissionGranted(for: key) else { return }
+            guard settings.route(key) != nil, !isEnabled(key) else { return }
+        }
         refreshDevices(catalog.devices)
         if let blocker = enableBlocker(for: key) {
             routeMessages[key] = blocker
@@ -214,9 +395,10 @@ public final class RoutesController {
         config.smallSpeakers = output.smallSpeakers
         config.crossoverHz = output.crossoverHz
         config.lfeGainDb = output.lfeGainDb
+        let inputUID = key.appBundleID.map { TapAggregateUID.route(bundleID: $0, outputUID: key.outputUID) } ?? key.inputUID
         let id: RouteID
         do {
-            id = try engine.addRoute(config, inputUID: key.inputUID, outputUID: key.outputUID)
+            id = try engine.addRoute(config, inputUID: inputUID, outputUID: key.outputUID)
         } catch {
             routeMessages[key] = .engine(error)
             return
@@ -234,8 +416,17 @@ public final class RoutesController {
                 self?.pollStats()
             }
         }
+        if key.isApp {
+            engineInputMaps[key] = config.inputMap
+            updateOutputTracking(key, now: clock.now)
+            if let bundleID = key.appBundleID, runningApp(bundleID: bundleID) != nil {
+                enqueue(key) { await $0.runBuild(key) }
+            }
+            updateRetryTimer()
+        }
     }
 
+    /// Removes the engine route at once (fade); an app route's teardown follows on its chain.
     public func disable(_ key: RouteKey) {
         guard let id = routeIDs.removeValue(forKey: key) else { return }
         do {
@@ -244,6 +435,11 @@ public final class RoutesController {
             if error != .routeNotFound {
                 routeMessages[key] = .engine(error)
             }
+        }
+        if key.isApp {
+            forgetAppRouteRun(key)
+            enqueue(key) { await $0.tapManager.teardown(key) }
+            updateRetryTimer()
         }
         routeStats[key] = nil
         if !isOutputActive(key.outputUID) {
@@ -257,10 +453,16 @@ public final class RoutesController {
     }
 
     /// Removes every engine route, each with its own fade: the engine may never be destroyed before exit.
+    /// Does not wait for tap teardowns: taps and tap aggregates are private and die with the process.
     public func shutdown() {
         for key in Array(routeIDs.keys) {
             disable(key)
         }
+        for observer in observers {
+            observer.cancel()
+        }
+        observers = []
+        retryScheduler.stop()
         setMeterTarget(nil)
         soakLogger.disable()
         soakLogURL = nil
@@ -270,16 +472,18 @@ public final class RoutesController {
 
     @discardableResult
     public func addRoute(inputUID: String, outputUID: String) -> RouteKey? {
-        let key = RouteKey(inputUID: inputUID, outputUID: outputUID)
-        do {
-            try settings.addRoute(definition(for: key))
-        } catch {
-            message = .settings(error)
-            return nil
+        add(definition(for: RouteKey(inputUID: inputUID, outputUID: outputUID)))
+    }
+
+    /// Adds a route whose source is one app; `name` is shown while the app is not running. `appOutput` nil keeps
+    /// a stored preference of the key.
+    @discardableResult
+    public func addAppRoute(bundleID: String, name: String, outputUID: String, appOutput: AppOutputBehavior? = nil) -> RouteKey? {
+        let key = RouteKey.app(bundleID: bundleID, outputUID: outputUID)
+        if let appOutput, settings.validate(key) == nil {
+            updatePreferences(key) { $0.appOutput = appOutput }
         }
-        clearSettingsMessage()
-        persist()
-        return key
+        return add(RouteDefinition(key: key, inputName: name, outputName: deviceName(uid: outputUID)))
     }
 
     public func removeRoute(_ key: RouteKey) {
@@ -290,16 +494,45 @@ public final class RoutesController {
             setMeterTarget(nil)
         }
         persist()
+        unregisterAfterPendingOperations(key)
     }
 
     /// Changes the devices of a disabled route; returns the new key, or nil when refused.
     @discardableResult
     public func changeDevices(of key: RouteKey, inputUID: String, outputUID: String) -> RouteKey? {
-        guard canEditRoute(key) else { return nil }
-        let newKey = RouteKey(inputUID: inputUID, outputUID: outputUID)
-        guard newKey != key else { return key }
+        replace(key, with: definition(for: RouteKey(inputUID: inputUID, outputUID: outputUID)))
+    }
+
+    /// Switches a disabled route between a device and an app source, keeping its output; nil when refused.
+    @discardableResult
+    public func changeSource(of key: RouteKey, to source: RouteSource) -> RouteKey? {
+        switch source {
+        case .device(let uid):
+            return replace(key, with: definition(for: RouteKey(inputUID: uid, outputUID: key.outputUID)))
+        case .app(let bundleID, let name):
+            let newKey = RouteKey.app(bundleID: bundleID, outputUID: key.outputUID)
+            return replace(key, with: RouteDefinition(key: newKey, inputName: name, outputName: deviceName(uid: key.outputUID)))
+        }
+    }
+
+    private func add(_ route: RouteDefinition) -> RouteKey? {
         do {
-            try settings.replaceRoute(key, with: definition(for: newKey))
+            try settings.addRoute(route)
+        } catch {
+            message = .settings(error)
+            return nil
+        }
+        clearSettingsMessage()
+        persist()
+        register(route.key)
+        return route.key
+    }
+
+    private func replace(_ key: RouteKey, with route: RouteDefinition) -> RouteKey? {
+        guard canEditRoute(key) else { return nil }
+        guard route.key != key else { return key }
+        do {
+            try settings.replaceRoute(key, with: route)
         } catch {
             message = .settings(error)
             return nil
@@ -307,14 +540,17 @@ public final class RoutesController {
         clearSettingsMessage()
         routeMessages[key] = nil
         persist()
-        return newKey
+        unregisterAfterPendingOperations(key)
+        register(route.key)
+        return route.key
     }
 
     // MARK: Route settings
 
+    /// Device routes only: an app route's map follows its tapped device.
     @discardableResult
     public func setInputMap(_ map: InputChannelMap, for key: RouteKey) -> Bool {
-        guard canEditRoute(key) else { return false }
+        guard !key.isApp, canEditRoute(key) else { return false }
         updatePreferences(key) { $0.inputMap = map }
         if case .inputMap = routeMessages[key] {
             routeMessages[key] = nil
@@ -334,6 +570,18 @@ public final class RoutesController {
         updatePreferences(key) { $0.detectHold = hold }
         if let id = routeIDs[key] {
             performRoute(key) { () throws(EngineError) in try engine.setDetectHold(hold, for: id) }
+        }
+    }
+
+    /// Persists the mute choice; an enabled route changes its tap in place on its chain (the capture hint keeps the
+    /// app playing until signal arrives), a disabled one only the registration.
+    public func setAppOutput(_ behavior: AppOutputBehavior, for key: RouteKey) {
+        guard let bundleID = key.appBundleID, settings.route(key) != nil else { return }
+        updatePreferences(key) { $0.appOutput = behavior }
+        if isEnabled(key) {
+            enqueueMuteUpdate(key)
+        } else {
+            tapManager.register(key: key, bundleID: bundleID, mute: behavior)
         }
     }
 
@@ -390,10 +638,16 @@ public final class RoutesController {
     // MARK: Polling
 
     public func pollStats() {
+        let now = clock.now
         for key in enabledKeys {
             guard let id = routeIDs[key] else { continue }
+            let previous = routeStats[key]
             do {
-                routeStats[key] = try engine.routeStats(id)
+                let stats = try engine.routeStats(id)
+                routeStats[key] = stats
+                if key.isApp {
+                    evaluateAppRoute(key, stats: stats, previous: previous, now: now)
+                }
             } catch {
                 routeMessages[key] = .engine(error)
             }
@@ -405,7 +659,7 @@ public final class RoutesController {
                 message = .engine(error)
             }
         }
-        if permission.status == .denied {
+        if permission.status == .denied, enabledKeys.contains(where: { !$0.isApp }) {
             message = .microphoneDenied
         }
         do {
@@ -493,6 +747,299 @@ public final class RoutesController {
 
     private var soakRows: [SoakRow] {
         enabledKeys.map { SoakRow(key: $0, stats: stats(for: $0), output: outputStats(for: $0.outputUID)) }
+    }
+
+    // MARK: Tap operations
+
+    /// Waits until the route's operation chain is idle (tests).
+    func awaitTapOperations(for key: RouteKey) async {
+        while let tail = chainTails[key] {
+            await tail.value
+        }
+    }
+
+    func isChainIdle(_ key: RouteKey) -> Bool {
+        chainDepths[key] == nil
+    }
+
+    /// Only enqueues: the event loop never awaits an operation.
+    func handle(_ event: TapEvent) {
+        tapRevision += 1
+        switch event {
+        case .needsRebuild(let key):
+            guard isActive(key) else { return }
+            enqueue(key) { await $0.runRebuild(key) }
+        case .processesChanged(let key):
+            guard isActive(key) else { return }
+            enqueue(key) { await $0.runProcessUpdate(key) }
+        case .appGone(let key):
+            guard isActive(key) else { return }
+            enqueue(key) { controller in
+                await controller.tapManager.teardown(key)
+                controller.clearTapFailure(key)
+            }
+        case .appAppeared(let key):
+            guard isActive(key) else { return }
+            enqueue(key) { await $0.runBuild(key) }
+        }
+    }
+
+    /// A new app list: output tracking, then a build for every enabled app route that lacks its tap.
+    func appsChanged(_ list: [AudioApp]) {
+        audioApps = list
+        let now = clock.now
+        for key in enabledKeys where key.isApp {
+            updateOutputTracking(key, now: now)
+        }
+        retryMissingTaps()
+    }
+
+    /// The 2 s tick: notices a finished launch probe and retries missing taps.
+    func retryTick() {
+        noteProbeState()
+        retryMissingTaps()
+        updateRetryTimer()
+    }
+
+    private func isActive(_ key: RouteKey) -> Bool {
+        settings.route(key) != nil && routeIDs[key] != nil
+    }
+
+    private func enqueue(_ key: RouteKey, _ operation: @escaping @MainActor (RoutesController) async -> Void) {
+        let previous = chainTails[key]
+        chainDepths[key, default: 0] += 1
+        chainTails[key] = Task { [weak self] in
+            await previous?.value
+            guard let self else { return }
+            await operation(self)
+            self.operationFinished(key)
+        }
+    }
+
+    private func operationFinished(_ key: RouteKey) {
+        let depth = (chainDepths[key] ?? 1) - 1
+        if depth > 0 {
+            chainDepths[key] = depth
+        } else {
+            chainDepths[key] = nil
+            chainTails[key] = nil
+        }
+        tapRevision += 1
+    }
+
+    private func register(_ key: RouteKey) {
+        guard let bundleID = key.appBundleID else { return }
+        tapManager.register(key: key, bundleID: bundleID, mute: preferences(for: key).appOutput)
+    }
+
+    /// Runs after any teardown already on the chain; skipped when the key was added again meanwhile.
+    private func unregisterAfterPendingOperations(_ key: RouteKey) {
+        guard key.isApp else { return }
+        enqueue(key) { controller in
+            if controller.settings.route(key) == nil {
+                controller.tapManager.unregister(key: key)
+            }
+        }
+    }
+
+    private func effectiveMute(_ key: RouteKey) -> AppOutputBehavior {
+        captureMissingRoutes.contains(key) ? .keepPlaying : preferences(for: key).appOutput
+    }
+
+    private func isTapping(_ key: RouteKey) -> Bool {
+        if case .tapping = tapManager.state(for: key) { return true }
+        return false
+    }
+
+    /// Sets the planned map on the engine route before the tap aggregate exists, then builds. Re-validates after
+    /// every await; a route disabled meanwhile gets its teardown from the chain.
+    private func runBuild(_ key: RouteKey) async {
+        guard isActive(key), !isTapping(key) else { return }
+        await tapManager.refresh()
+        guard isActive(key), !isTapping(key) else { return }
+        applyInputMap(inputMap(for: key), to: key)
+        do throws(TapError) {
+            try await tapManager.build(key: key, mute: effectiveMute(key))
+        } catch {
+            guard isActive(key) else { return }
+            buildFailed(key, error)
+            return
+        }
+        guard isActive(key) else { return }
+        if let info = tapInfo(for: key) {
+            applyInputMap(info.inputMap, to: key)
+        }
+        buildSucceeded(key)
+    }
+
+    private func runRebuild(_ key: RouteKey) async {
+        guard isActive(key) else { return }
+        await tapManager.teardown(key)
+        await runBuild(key)
+    }
+
+    private func runProcessUpdate(_ key: RouteKey) async {
+        guard isActive(key), isTapping(key) else { return }
+        do throws(TapError) {
+            try await tapManager.updateProcesses(key)
+        } catch {
+            guard isActive(key) else { return }
+            // A tap with a stale process list is replaced: the retry builds it again.
+            if error != .processGone, !captureMissingRoutes.contains(key) {
+                routeMessages[key] = .tapFailed(error)
+            }
+            await tapManager.teardown(key)
+        }
+    }
+
+    private func enqueueMuteUpdate(_ key: RouteKey) {
+        enqueue(key) { controller in
+            guard controller.isActive(key) else { return }
+            do throws(TapError) {
+                try await controller.tapManager.setMute(controller.effectiveMute(key), for: key)
+            } catch {
+                guard controller.isActive(key), !controller.captureMissingRoutes.contains(key) else { return }
+                controller.routeMessages[key] = .tapFailed(error)
+            }
+        }
+    }
+
+    private func applyInputMap(_ map: InputChannelMap, to key: RouteKey) {
+        guard let id = routeIDs[key], engineInputMaps[key] != map else { return }
+        do {
+            try engine.setInputMap(map, for: id)
+            engineInputMaps[key] = map
+        } catch {
+            if error != .routeNotFound {
+                routeMessages[key] = .engine(error)
+            }
+        }
+    }
+
+    private func buildSucceeded(_ key: RouteKey) {
+        clearTapFailure(key)
+        processGoneRoutes.remove(key)
+        let now = clock.now
+        if !captureMissingRoutes.contains(key) {
+            captureTracks[key] = CaptureTrack(builtAt: now, signalCycles: stats(for: key).inputSignalCycles)
+        }
+        updateOutputTracking(key, now: now)
+    }
+
+    /// A failed re-run of the capture probe shows as the permission wait, an app that quit as waiting for it.
+    private func buildFailed(_ key: RouteKey, _ error: TapError) {
+        guard tapManager.captureProbe == .done else { return }
+        if error == .processGone {
+            clearTapFailure(key)
+            processGoneRoutes.insert(key)
+            return
+        }
+        processGoneRoutes.remove(key)
+        if !captureMissingRoutes.contains(key) {
+            routeMessages[key] = .tapFailed(error)
+        }
+    }
+
+    private func clearTapFailure(_ key: RouteKey) {
+        if case .tapFailed = routeMessages[key] {
+            routeMessages[key] = nil
+        }
+    }
+
+    /// Only when the chain is idle, so a held build never gets a second one queued behind it.
+    private func retryMissingTaps() {
+        for key in enabledKeys {
+            guard let bundleID = key.appBundleID, isChainIdle(key), !isTapping(key), runningApp(bundleID: bundleID) != nil
+            else { continue }
+            enqueue(key) { await $0.runBuild(key) }
+        }
+    }
+
+    private func updateRetryTimer() {
+        let needed = started && (enabledKeys.contains { $0.isApp } || tapManager.captureProbe == .pending)
+        if needed, !retryScheduler.isRunning {
+            retryScheduler.start(every: Self.tapRetryInterval) { [weak self] in
+                self?.retryTick()
+            }
+        } else if !needed, retryScheduler.isRunning {
+            retryScheduler.stop()
+        }
+    }
+
+    private func noteProbeState() {
+        let state = tapManager.captureProbe
+        if state != seenProbeState {
+            seenProbeState = state
+            tapRevision += 1
+        }
+    }
+
+    private func updateOutputTracking(_ key: RouteKey, now: Date) {
+        guard let bundleID = key.appBundleID else { return }
+        if runningApp(bundleID: bundleID)?.isRunningOutput == true {
+            if outputSince[key] == nil {
+                outputSince[key] = now
+            }
+        } else {
+            outputSince[key] = nil
+        }
+    }
+
+    private func forgetAppRouteRun(_ key: RouteKey) {
+        engineInputMaps[key] = nil
+        captureTracks[key] = nil
+        outputSince[key] = nil
+        pausedAppRoutes.remove(key)
+        processGoneRoutes.remove(key)
+        if captureMissingRoutes.remove(key) != nil, case .captureMissing = routeMessages[key] {
+            routeMessages[key] = nil
+        }
+    }
+
+    /// Paused-app status and the audio capture heuristic of one enabled app route at one poll.
+    private func evaluateAppRoute(_ key: RouteKey, stats: RouteStats, previous: RouteStats?, now: Date) {
+        guard let bundleID = key.appBundleID else { return }
+        updateOutputTracking(key, now: now)
+        let app = runningApp(bundleID: bundleID)
+        let runsOutput = app?.isRunningOutput == true
+        let callbacksGrew = stats.inputCallbacks > (previous?.inputCallbacks ?? 0)
+        if stats.state.isActive, !callbacksGrew, !runsOutput {
+            pausedAppRoutes.insert(key)
+        } else {
+            pausedAppRoutes.remove(key)
+        }
+
+        guard var track = captureTracks[key] else { return }
+        defer { captureTracks[key] = track }
+        if stats.inputSignalCycles > track.signalCycles {
+            track.signalCycles = stats.inputSignalCycles
+            track.signalSeen = true
+            track.hintAt = nil
+            if captureMissingRoutes.remove(key) != nil {
+                if case .captureMissing = routeMessages[key] {
+                    routeMessages[key] = nil
+                }
+                enqueueMuteUpdate(key)
+            }
+            return
+        }
+        if captureMissingRoutes.contains(key) {
+            let since = track.lastCaptureRebuild ?? track.hintAt ?? now
+            if now.timeIntervalSince(since) >= Self.captureRebuildInterval - Self.timeTolerance, isChainIdle(key), app != nil {
+                track.lastCaptureRebuild = now
+                enqueue(key) { await $0.runRebuild(key) }
+            }
+            return
+        }
+        guard !track.signalSeen, stats.state == .running, callbacksGrew, isTapping(key), let outputStart = outputSince[key]
+        else { return }
+        let windowStart = max(track.builtAt, outputStart)
+        guard now.timeIntervalSince(windowStart) >= Self.captureHintDelay - Self.timeTolerance else { return }
+        track.hintAt = now
+        track.lastCaptureRebuild = nil
+        captureMissingRoutes.insert(key)
+        routeMessages[key] = .captureMissing(app: displayName(uid: key.inputUID))
+        enqueueMuteUpdate(key)
     }
 
     // MARK: Helpers

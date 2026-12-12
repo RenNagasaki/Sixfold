@@ -11,8 +11,12 @@ public struct MenuRouteRow: Identifiable, Equatable, Sendable {
     public let toggleLabel: String
     /// The last route message, else why the route cannot be switched on.
     public let messageText: String?
-    /// Shown even while the route runs: same-device channels that may feed back.
+    /// Shown even while the route runs: same-device channels that may feed back, or an app heard twice.
     public let warningText: String?
+    /// The message comes with a button that opens `PrivacySettings.audioCaptureURL` (the App performs it).
+    public let opensPrivacySettings: Bool
+    /// An app route that keeps playing while another route mutes the same app.
+    public let noteText: String?
 }
 
 /// The compact menu: one row per route with status and toggle, soak log, settings and quit.
@@ -38,12 +42,19 @@ public final class MenuModel {
             return MenuRouteRow(
                 id: key,
                 label: label,
-                status: text.routeStatus(isEnabled: isEnabled, stats: controller.stats(for: key), mode: controller.preferences(for: key).mode),
+                status: text.routeStatus(
+                    isEnabled: isEnabled,
+                    stats: controller.stats(for: key),
+                    mode: controller.preferences(for: key).mode,
+                    appWait: controller.appWait(for: key)
+                ),
                 isEnabled: isEnabled,
                 canToggle: isEnabled || controller.canEnable(key),
                 toggleLabel: l10n(.routeToggleFor, label),
                 messageText: message.map(describe),
-                warningText: text.feedbackWarning(controller.feedbackChannels(for: key))
+                warningText: RouteNotes.warning(for: key, controller: controller, text: text),
+                opensPrivacySettings: message?.opensPrivacySettings ?? false,
+                noteText: RouteNotes.mutedByOtherRoute(for: key, controller: controller, text: text)
             )
         }
     }
@@ -55,6 +66,9 @@ public final class MenuModel {
     public var messageText: String? {
         controller.message.map(describe)
     }
+
+    public var openPrivacySettingsLabel: String { l10n(.openPrivacySettings) }
+    public var privacySettingsURL: URL { PrivacySettings.audioCaptureURL }
 
     public func setEnabled(_ enabled: Bool, for key: RouteKey) async {
         await controller.setEnabled(enabled, for: key)

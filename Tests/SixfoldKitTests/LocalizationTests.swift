@@ -53,5 +53,7 @@ import Testing
 
         #expect(Set(english.keys) == Set(german.keys))
         #expect(english.keys.contains("NSMicrophoneUsageDescription"))
+        #expect(english.keys.contains("NSAudioCaptureUsageDescription"))
+        #expect(german.keys.contains("NSAudioCaptureUsageDescription"))
     }
 }

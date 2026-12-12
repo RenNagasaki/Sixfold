@@ -24,7 +24,7 @@ public protocol SoakLogger: AnyObject {
 @MainActor
 public final class CsvSoakLogger: SoakLogger {
     public static let header =
-        "input_uid,output_uid,timestamp,state,input_rate,output_rate,input_buffer,output_buffer,fill_frames,target_fill_frames,ratio,drift_ppm,underruns,overruns,excess_discards,input_overloads,output_overloads,input_rate_scalar,output_rate_scalar,internal_latency_ms,input_discontinuities,output_discontinuities,last_input_gap_frames,last_output_gap_frames,input_format,active_mode,mode_switches,input_seam_fades,input_seams_skipped,output_gap_fades,restarts,limiter_engagements,limiter_max_reduction_db"
+        "input_uid,output_uid,timestamp,state,input_rate,output_rate,input_buffer,output_buffer,fill_frames,target_fill_frames,ratio,drift_ppm,underruns,overruns,excess_discards,input_overloads,output_overloads,input_rate_scalar,output_rate_scalar,internal_latency_ms,input_discontinuities,output_discontinuities,last_input_gap_frames,last_output_gap_frames,input_format,active_mode,mode_switches,input_seam_fades,input_seams_skipped,output_gap_fades,restarts,limiter_engagements,limiter_max_reduction_db,input_signal_cycles"
     public static let interval: TimeInterval = 10
     // Poll ticks jitter around the interval; half a 1 s poll keeps one line per interval.
     private static let dueTolerance: TimeInterval = 0.5
@@ -145,6 +145,7 @@ public final class CsvSoakLogger: SoakLogger {
             String(s.restarts),
             String(row.output.limiterEngagements),
             fixed(row.output.limiterMaxReductionDb, 2),
+            String(s.inputSignalCycles),
         ].joined(separator: ",")
     }
 

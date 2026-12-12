@@ -103,6 +103,7 @@ typedef struct {
   uint64_t restarts;             /* automatic restarts after an interruption */
   int32_t last_interruption;     /* SF_ROUTE_STOPPED_DEVICE_LOST or SF_ROUTE_STOPPED_FORMAT_CHANGED, 0 = none */
   int32_t last_error;            /* SF_ERR_* of the last failed (re)start attempt, SF_OK after a successful one */
+  uint64_t input_signal_cycles;  /* input cycles in which any sample of a wired input role is not exactly 0.0f */
 } SfStats;
 /* SfStats per route: output_* fields mirror the route's bus; input_overloads counts the route's input device.
    In WAITING_* the rates, format and mode of the last run stay; counters are cumulative over the route id. */
@@ -143,6 +144,10 @@ int32_t sf_engine_remove_route(SixfoldEngine *engine, SfRouteId route);
 int32_t sf_engine_set_route_intensity(SixfoldEngine *engine, SfRouteId route, float intensity);
 int32_t sf_engine_set_route_mode(SixfoldEngine *engine, SfRouteId route, int32_t mode);
 int32_t sf_engine_set_route_detect_hold(SixfoldEngine *engine, SfRouteId route, float seconds);
+/* Extras NULL = all SF_CHANNEL_NONE. The only setter that restarts a PRIMING/RUNNING route (input IOProc rebuilt,
+   restarts and last_interruption unchanged); full contract in include/CLAUDE.md. */
+int32_t sf_engine_set_route_input_map(SixfoldEngine *engine, SfRouteId route, uint32_t left, uint32_t right,
+                                      const uint32_t extra[SF_INPUT_EXTRA_ROLES]);
 /* Apply to every route on the output; SF_ERR_ROUTE_NOT_FOUND when no route uses output_uid. The test tone sounds
    whenever the bus IOProc runs, survives route add/remove and bus restarts, and is reset when the bus ends. */
 int32_t sf_engine_set_output_bass_management(SixfoldEngine *engine, const char *output_uid, uint32_t small_mask,

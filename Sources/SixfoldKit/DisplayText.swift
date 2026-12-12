@@ -8,6 +8,32 @@ public enum StatusMessage: Equatable, Sendable {
     case outputMap(OutputMapProblem)
     case inputMap(InputMapProblem)
     case settings(SettingsError)
+    /// Building the app's tap failed; retried automatically.
+    case tapFailed(TapError)
+    /// The tap delivers only zeros while the app plays: the audio capture permission is probably missing.
+    case captureMissing(app: String)
+    /// The audio capture prompt is open or not answered yet; app routes wait for it.
+    case capturePermissionPending
+    /// App routes need macOS 14.4.
+    case appRoutesUnavailable
+
+    /// Messages that come with the button that opens the audio capture privacy pane.
+    public var opensPrivacySettings: Bool {
+        if case .captureMissing = self { return true }
+        return false
+    }
+}
+
+/// Why an enabled app route does not play yet, in precedence order; device and format waits come from the engine.
+public enum AppRouteWait: Equatable, Sendable {
+    case capturePermission
+    case app(String)
+    case appToPlay(String)
+}
+
+public enum PrivacySettings {
+    /// Opens "Screen & System Audio Recording" (spike Q16); the App opens it with `NSWorkspace`.
+    public static let audioCaptureURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture")!
 }
 
 public struct DeviceOption: Identifiable, Equatable, Sendable {
@@ -43,6 +69,22 @@ public struct SpeakerGroup: Identifiable, Equatable, Sendable {
     public let label: String
 }
 
+/// Route warnings and notes shared by the menu and the settings window.
+@MainActor
+enum RouteNotes {
+    /// Feedback channels of a same-device route, or double playback of an app route.
+    static func warning(for key: RouteKey, controller: RoutesController, text: DisplayText) -> String? {
+        if key.isApp {
+            return controller.hasDoublePlayback(key) ? text.doublePlaybackWarning(app: controller.displayName(uid: key.inputUID)) : nil
+        }
+        return text.feedbackWarning(controller.feedbackChannels(for: key))
+    }
+
+    static func mutedByOtherRoute(for key: RouteKey, controller: RoutesController, text: DisplayText) -> String? {
+        controller.isMutedByOtherRoute(key) ? text.mutedByOtherRouteNote(app: controller.displayName(uid: key.inputUID)) : nil
+    }
+}
+
 /// Localized texts shared by the menu and the settings window.
 public struct DisplayText: Sendable {
     public let l10n: L10n
@@ -55,9 +97,16 @@ public struct DisplayText: Sendable {
         l10n(.routeLabel, input, output)
     }
 
-    /// Off while disabled; format and mode while active; the waiting state with its reason.
-    public func routeStatus(isEnabled: Bool, stats: RouteStats, mode: RouteMode) -> String {
+    /// Off while disabled; format and mode while active; the waiting state with its reason. An app route's wait
+    /// for the permission or the app wins over the engine state; waiting to play only shows while priming or running.
+    public func routeStatus(isEnabled: Bool, stats: RouteStats, mode: RouteMode, appWait: AppRouteWait? = nil) -> String {
         guard isEnabled else { return l10n(.statusOff) }
+        switch appWait {
+        case .capturePermission: return l10n(.statusWaitingCapture)
+        case .app(let name): return l10n(.statusWaitingApp, name)
+        case .appToPlay(let name) where stats.state.isActive: return l10n(.statusWaitingAppToPlay, name)
+        default: break
+        }
         switch stats.state {
         case .priming, .running:
             let active: L10nKey = stats.activeMode == .passthrough ? .modePassthrough : .modeUpmix
@@ -120,7 +169,39 @@ public struct DisplayText: Sendable {
         case .settings(.tooManyRoutes(let outputUID)):
             l10n(.messageTooManyRoutes, name(outputUID), l10n.integer(UInt64(SixfoldSettings.maxRoutesPerOutput)))
         case .engine(let error): self.error(error)
+        case .tapFailed(let error): tapError(error)
+        case .captureMissing(let app): l10n(.messageCaptureMissing, app)
+        case .capturePermissionPending: l10n(.statusWaitingCapture)
+        case .appRoutesUnavailable: l10n(.noteAppRoutesUnavailable)
         }
+    }
+
+    public func tapError(_ error: TapError) -> String {
+        switch error {
+        case .unavailable: l10n(.noteAppRoutesUnavailable)
+        case .processGone: l10n(.messageTapProcessGone)
+        case .failed(let status): l10n(.messageTapFailed, String(status))
+        }
+    }
+
+    public func appOutputLabel(_ behavior: AppOutputBehavior) -> String {
+        switch behavior {
+        case .muteWhileRouted: l10n(.appOutputMute)
+        case .keepPlaying: l10n(.appOutputKeep)
+        }
+    }
+
+    public func doublePlaybackWarning(app: String) -> String {
+        l10n(.warningDoublePlayback, app)
+    }
+
+    public func mutedByOtherRouteNote(app: String) -> String {
+        l10n(.noteMutedByOtherRoute, app)
+    }
+
+    /// "UMC 1820: 8 channels"
+    public func tappedDeviceSummary(device: String, channels: Int) -> String {
+        l10n(.settingsTappedDevice, device, l10n.integer(UInt64(max(channels, 0))))
     }
 
     public func error(_ error: EngineError) -> String {
@@ -285,6 +366,7 @@ public struct DisplayText: Sendable {
             row(.counterRestarts, l10n.integer(s.restarts)),
             row(.counterLastInterruption, s.lastInterruption.map(interruption) ?? unavailable),
             row(.counterLastError, s.lastError.map(reason) ?? unavailable),
+            row(.counterInputSignal, l10n.integer(s.inputSignalCycles)),
         ]
     }
 

@@ -100,6 +100,11 @@ int32_t sf_engine_set_route_detect_hold(SixfoldEngine* engine, SfRouteId route, 
     return engine == nullptr ? SF_ERR_INVALID_ARGUMENT : engine->engine.setRouteDetectHold(route, seconds);
 }
 
+int32_t sf_engine_set_route_input_map(SixfoldEngine* engine, SfRouteId route, uint32_t left, uint32_t right,
+                                      const uint32_t extra[SF_INPUT_EXTRA_ROLES]) {
+    return engine == nullptr ? SF_ERR_INVALID_ARGUMENT : engine->engine.setRouteInputMap(route, left, right, extra);
+}
+
 int32_t sf_engine_set_output_bass_management(SixfoldEngine* engine, const char* output_uid, uint32_t small_mask,
                                              float crossover_hz, float lfe_gain_db) {
     return engine == nullptr ? SF_ERR_INVALID_ARGUMENT

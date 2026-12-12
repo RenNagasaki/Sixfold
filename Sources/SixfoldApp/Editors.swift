@@ -1,5 +1,7 @@
+import AppKit
 import SixfoldKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct HintText: View {
     let text: String
@@ -24,6 +26,111 @@ struct MessageBanner: View {
     }
 }
 
+struct AppIcon: View {
+    let bundleURL: URL?
+    let accessibilityLabel: String
+    var size: CGFloat = 20
+
+    var body: some View {
+        Image(nsImage: bundleURL.map { NSWorkspace.shared.icon(forFile: $0.path) } ?? NSWorkspace.shared.icon(for: .application))
+            .resizable()
+            .frame(width: size, height: size)
+            .accessibilityLabel(accessibilityLabel)
+    }
+}
+
+struct PrivacySettingsButton: View {
+    let label: String
+    let url: URL
+
+    var body: some View {
+        Button(label) { NSWorkspace.shared.open(url) }
+            .controlSize(.small)
+            .accessibilityLabel(label)
+    }
+}
+
+struct AppOutputPicker: View {
+    let model: SettingsWindowModel
+    let selection: Binding<AppOutputBehavior>
+
+    var body: some View {
+        Picker(model.l10n(.appOutput), selection: selection) {
+            ForEach(model.appOutputOptions, id: \.self) { behavior in
+                Text(model.appOutputLabel(behavior)).tag(behavior)
+            }
+        }
+        .accessibilityLabel(model.l10n(.appOutput))
+    }
+}
+
+struct SourceKindPicker: View {
+    let model: SettingsWindowModel
+    let selection: Binding<RouteSourceKind>
+
+    var body: some View {
+        Picker(model.l10n(.settingsSource), selection: selection) {
+            ForEach(model.sourceKinds, id: \.self) { kind in
+                Text(model.sourceKindLabel(kind))
+                    .tag(kind)
+                    .selectionDisabled(kind == .app && !model.canChooseAppSource)
+            }
+        }
+        .pickerStyle(.segmented)
+        .accessibilityLabel(model.l10n(.settingsSource))
+        if let note = model.appSourceNote {
+            HintText(text: note, color: .secondary)
+        }
+    }
+}
+
+struct AppPickerList: View {
+    let model: SettingsWindowModel
+    let options: [AppOption]
+    let selection: Binding<String?>
+    let choose: (URL) -> Void
+
+    private var l10n: L10n { model.l10n }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            List(selection: selection) {
+                ForEach(options) { option in
+                    HStack(spacing: 8) {
+                        AppIcon(bundleURL: option.bundleURL, accessibilityLabel: option.iconAccessibilityLabel)
+                        Text(option.name).lineLimit(1)
+                        Spacer()
+                        if option.isPlaying {
+                            Image(systemName: "speaker.wave.2.fill")
+                                .foregroundStyle(.secondary)
+                                .help(l10n(.appPlaying))
+                                .accessibilityLabel(l10n(.appPlaying))
+                        }
+                    }
+                    .tag(option.id)
+                }
+            }
+            .listStyle(.bordered)
+            .frame(height: 180)
+            .accessibilityLabel(l10n(.settingsApp))
+            Button(model.chooseAppLabel, action: openPanel)
+                .accessibilityLabel(model.chooseAppLabel)
+        }
+    }
+
+    private func openPanel() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.application]
+        panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.message = model.openPanelMessage
+        panel.prompt = model.openPanelPrompt
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        choose(url)
+    }
+}
+
 struct DeviceOptionsContent: View {
     let options: [DeviceOption]
 
@@ -37,9 +144,12 @@ struct DeviceOptionsContent: View {
 struct OptionalDeviceOptionsContent: View {
     let l10n: L10n
     let options: [DeviceOption]
+    var includesNone = true
 
     var body: some View {
-        Text(l10n(.deviceNone)).tag(String?.none)
+        if includesNone {
+            Text(l10n(.deviceNone)).tag(String?.none)
+        }
         ForEach(options) { option in
             Text(option.name).tag(Optional(option.id))
         }

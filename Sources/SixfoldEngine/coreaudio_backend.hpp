@@ -1,6 +1,7 @@
 #pragma once
 
 #include "device_backend.hpp"
+#include "io_proc_slot.hpp"
 
 #include <CoreAudio/CoreAudio.h>
 
@@ -37,10 +38,10 @@ public:
 
 private:
     struct Proc {
+        Proc(AudioObjectID device, IOProcCallback callback, void* ctx) : device(device), slot(callback, ctx) {}
         AudioObjectID device = kAudioObjectUnknown;
         AudioDeviceIOProcID id = nullptr;
-        IOProcCallback callback = nullptr;
-        void* ctx = nullptr;
+        IOProcSlot slot;
     };
 
     struct Registration {
@@ -65,6 +66,7 @@ private:
 
     std::mutex mutex_;
     std::map<IOProcHandle, std::unique_ptr<Proc>> procs_;
+    std::vector<std::unique_ptr<Proc>> retired_;
     std::map<ListenerToken, Listener> listeners_;
     IOProcHandle nextHandle_ = 1;
     ListenerToken nextToken_ = 1;

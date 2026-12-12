@@ -27,6 +27,7 @@ import Testing
         stats.inputRateScalar = 1.000012
         stats.outputRateScalar = 0.999988
         stats.internalLatencyMs = 26.75
+        stats.inputSignalCycles = 1234
         return stats
     }()
 
@@ -38,7 +39,7 @@ import Testing
     }()
 
     static let odd = RouteKey(inputUID: "in,\"x", outputUID: "out")
-    static let values = "48000.0,44100.0,512,480,1234.50,1200.00,1.088435374,-12.345,1,2,3,4,5,1.000012000,0.999988000,26.750,0,0,0.00,0.00,none,upmix,0,0,0,0,0,2,3.46"
+    static let values = "48000.0,44100.0,512,480,1234.50,1200.00,1.088435374,-12.345,1,2,3,4,5,1.000012000,0.999988000,26.750,0,0,0.00,0.00,none,upmix,0,0,0,0,0,2,3.46,1234"
 
     static func row(_ key: RouteKey = Fixtures.loopbackToUsb, _ stats: RouteStats = running, output: OutputStats = output) -> SoakRow {
         SoakRow(key: key, stats: stats, output: output)
@@ -65,7 +66,7 @@ import Testing
         #expect(url == environment.directory.appendingPathComponent("soak-20261209-235955Z.csv"))
         #expect(logger.fileURL == url)
         #expect(content == """
-            input_uid,output_uid,timestamp,state,input_rate,output_rate,input_buffer,output_buffer,fill_frames,target_fill_frames,ratio,drift_ppm,underruns,overruns,excess_discards,input_overloads,output_overloads,input_rate_scalar,output_rate_scalar,internal_latency_ms,input_discontinuities,output_discontinuities,last_input_gap_frames,last_output_gap_frames,input_format,active_mode,mode_switches,input_seam_fades,input_seams_skipped,output_gap_fades,restarts,limiter_engagements,limiter_max_reduction_db
+            input_uid,output_uid,timestamp,state,input_rate,output_rate,input_buffer,output_buffer,fill_frames,target_fill_frames,ratio,drift_ppm,underruns,overruns,excess_discards,input_overloads,output_overloads,input_rate_scalar,output_rate_scalar,internal_latency_ms,input_discontinuities,output_discontinuities,last_input_gap_frames,last_output_gap_frames,input_format,active_mode,mode_switches,input_seam_fades,input_seams_skipped,output_gap_fades,restarts,limiter_engagements,limiter_max_reduction_db,input_signal_cycles
             "loopback","usb",2026-12-09T23:59:55Z,running,\(Self.values)
             "in,""x","out",2026-12-09T23:59:55Z,running,\(Self.values)
             "loopback","usb",2026-12-10T00:00:05Z,running,\(Self.values)
@@ -80,8 +81,8 @@ import Testing
         let url = try logger.enable(with: [Self.row()])
         let lines = try lines(url)
 
-        #expect(lines[0].split(separator: ",").count == 33)
-        #expect(lines[1].split(separator: ",").count == 33)
+        #expect(lines[0].split(separator: ",").count == 34)
+        #expect(lines[1].split(separator: ",").count == 34)
     }
 
     @Test func waitingRoutesAreLoggedWithTheirStateAndRestarts() throws {
@@ -94,7 +95,7 @@ import Testing
         let lines = try lines(url)
 
         #expect(lines[1].hasPrefix("\"in,\"\"x\",\"out\",2026-12-09T23:59:55Z,waiting_format,"))
-        #expect(lines[1].hasSuffix(",0,0,0,0,7,2,3.46"))
+        #expect(lines[1].hasSuffix(",0,0,0,0,7,2,3.46,1234"))
     }
 
     @Test func pollJitterStillGivesOneLinePerInterval() throws {
@@ -157,7 +158,7 @@ import Testing
         let lines = try lines(url)
 
         #expect(lines.count == 3)
-        #expect(lines[2].hasSuffix(",0,3,6.02"))
+        #expect(lines[2].hasSuffix(",0,3,6.02,1234"))
     }
 
     @Test func aRouteThatJoinsGetsAnImmediateRowAndADroppedRouteNoMore() throws {
@@ -210,6 +211,6 @@ import Testing
 
         let url = try logger.enable(with: [Self.row(Fixtures.loopbackToUsb, stats)])
 
-        #expect(try lines(url)[1].hasSuffix(",26.750,0,0,0.00,0.00,7.1,passthrough,7,8,9,10,0,2,3.46"))
+        #expect(try lines(url)[1].hasSuffix(",26.750,0,0,0.00,0.00,7.1,passthrough,7,8,9,10,0,2,3.46,1234"))
     }
 }

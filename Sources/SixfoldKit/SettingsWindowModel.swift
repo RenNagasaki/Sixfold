@@ -6,6 +6,20 @@ public enum SettingsSelection: Hashable, Sendable {
     case output(String)
 }
 
+public enum RouteSourceKind: Hashable, Sendable, CaseIterable {
+    case device
+    case app
+}
+
+/// One app in the add-route picker; the App shows the icon of `bundleURL` (generic icon when nil).
+public struct AppOption: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let name: String
+    public let bundleURL: URL?
+    public let isPlaying: Bool
+    public let iconAccessibilityLabel: String
+}
+
 public struct SidebarItem: Identifiable, Equatable, Sendable {
     public let id: SettingsSelection
     public let title: String
@@ -27,12 +41,32 @@ public final class SettingsWindowModel {
     /// Draft of the add-route form; the same device may be input and output.
     public var newRouteInputUID: String?
     public var newRouteOutputUID: String?
+    /// App sources only on macOS 14.4+; below, `appSourceNote` explains why.
+    public var newRouteSourceKind: RouteSourceKind = .device
+    public private(set) var newRouteApp: AudioApp?
+    public var newRouteAppOutput: AppOutputBehavior = .muteWhileRouted
+    /// Why the last app chosen with the open panel was refused.
+    public private(set) var newRouteAppRefusal: String?
+    /// Source kind picked on the route page before a device or app of that kind is chosen; cleared on selection.
+    public private(set) var routeSourceKindDraft: RouteSourceKind?
+    /// Why the last app chosen with the open panel on the route page was refused.
+    public private(set) var routeAppRefusal: String?
 
     @ObservationIgnored private let controller: RoutesController
+    @ObservationIgnored private let appLocator: AppLocator
+    @ObservationIgnored private let ownBundleID: String?
 
-    public init(controller: RoutesController, l10n: L10n) {
+    /// `ownBundleID`: Sixfold's own id, refused as an app source.
+    public init(
+        controller: RoutesController,
+        l10n: L10n,
+        appLocator: AppLocator = WorkspaceAppLocator(),
+        ownBundleID: String? = Bundle.main.bundleIdentifier
+    ) {
         self.controller = controller
         self.l10n = l10n
+        self.appLocator = appLocator
+        self.ownBundleID = ownBundleID
         text = DisplayText(l10n: l10n)
     }
 
@@ -46,6 +80,8 @@ public final class SettingsWindowModel {
 
     public func select(_ selection: SettingsSelection?) {
         self.selection = selection
+        routeSourceKindDraft = nil
+        routeAppRefusal = nil
         updateMeterTarget()
     }
 
@@ -55,7 +91,7 @@ public final class SettingsWindowModel {
             return SidebarItem(
                 id: .route(key),
                 title: routeLabel(key),
-                subtitle: text.routeStatus(isEnabled: controller.isEnabled(key), stats: controller.stats(for: key), mode: controller.preferences(for: key).mode),
+                subtitle: status(key),
                 isActive: controller.isEnabled(key)
             )
         }
@@ -81,7 +117,8 @@ public final class SettingsWindowModel {
     // MARK: Device options
 
     public var inputOptions: [DeviceOption] {
-        options(controller.inputDevices, including: [newRouteInputUID, selectedRouteKey?.inputUID])
+        let selectedInput = selectedRouteKey.flatMap { $0.isApp ? nil : $0.inputUID }
+        return options(controller.inputDevices, including: [newRouteInputUID, selectedInput])
     }
 
     public var outputOptions: [DeviceOption] {
@@ -90,36 +127,159 @@ public final class SettingsWindowModel {
 
     // MARK: Add and remove
 
-    public var canAddRoute: Bool {
-        guard let input = newRouteInputUID, let output = newRouteOutputUID else { return false }
-        return controller.settings.validate(RouteKey(inputUID: input, outputUID: output)) == nil
+    /// The key the draft would add, nil while incomplete.
+    private var draftKey: RouteKey? {
+        guard let output = newRouteOutputUID else { return nil }
+        switch newRouteSourceKind {
+        case .device:
+            return newRouteInputUID.map { RouteKey(inputUID: $0, outputUID: output) }
+        case .app:
+            guard canChooseAppSource else { return nil }
+            return newRouteApp.map { RouteKey.app(bundleID: $0.bundleID, outputUID: output) }
+        }
     }
 
-    /// Why the drafted route cannot be added; nil while the draft is incomplete or valid.
+    public var canAddRoute: Bool {
+        guard let key = draftKey else { return false }
+        return controller.settings.validate(key) == nil
+    }
+
+    /// Why the drafted route cannot be added (a refused app first); nil while the draft is incomplete or valid.
     public var addRouteProblemText: String? {
-        guard let input = newRouteInputUID, let output = newRouteOutputUID,
-              let problem = controller.settings.validate(RouteKey(inputUID: input, outputUID: output))
-        else { return nil }
+        if newRouteSourceKind == .app, let refusal = newRouteAppRefusal {
+            return refusal
+        }
+        guard let key = draftKey, let problem = controller.settings.validate(key) else { return nil }
         return text.message(.settings(problem), name: controller.displayName)
     }
 
-    /// Same-device feedback risk of the draft with the maps it would start with.
+    /// Same-device feedback risk of a device draft with the maps it would start with; double playback of an app
+    /// draft that keeps playing on the output it would route to.
     public var addRouteWarningText: String? {
-        guard let input = newRouteInputUID, let output = newRouteOutputUID else { return nil }
-        return text.feedbackWarning(controller.feedbackChannels(for: RouteKey(inputUID: input, outputUID: output)))
+        guard let key = draftKey else { return nil }
+        guard let app = newRouteApp, key.isApp else {
+            return text.feedbackWarning(controller.feedbackChannels(for: key))
+        }
+        guard newRouteAppOutput == .keepPlaying,
+              TappedDeviceRule.choose(current: nil, running: app.outputDeviceUIDs, defaultOutput: nil) == key.outputUID
+        else { return nil }
+        return text.doublePlaybackWarning(app: app.name)
     }
 
     /// Adds the drafted route, selects it and clears the draft; a refused key shows a message.
     @discardableResult
     public func addRoute() -> Bool {
-        guard let input = newRouteInputUID, let output = newRouteOutputUID,
-              let key = controller.addRoute(inputUID: input, outputUID: output)
-        else { return false }
-        newRouteInputUID = nil
-        newRouteOutputUID = nil
+        guard let draft = draftKey else { return false }
+        let added: RouteKey?
+        if let app = newRouteApp, draft.isApp {
+            added = controller.addAppRoute(bundleID: app.bundleID, name: app.name, outputUID: draft.outputUID, appOutput: newRouteAppOutput)
+        } else {
+            added = controller.addRoute(inputUID: draft.inputUID, outputUID: draft.outputUID)
+        }
+        guard let key = added else { return false }
+        resetAddRouteDraft()
         select(.route(key))
         return true
     }
+
+    /// Clears the add-route form: no devices, device source, no app, mute while routed.
+    public func resetAddRouteDraft() {
+        newRouteInputUID = nil
+        newRouteOutputUID = nil
+        newRouteSourceKind = .device
+        newRouteApp = nil
+        newRouteAppRefusal = nil
+        newRouteAppOutput = .muteWhileRouted
+    }
+
+    // MARK: App sources
+
+    public var canChooseAppSource: Bool { controller.appRoutesSupported }
+
+    /// The macOS 14.4 note while app sources are unavailable.
+    public var appSourceNote: String? {
+        canChooseAppSource ? nil : l10n(.noteAppRoutesUnavailable)
+    }
+
+    public var sourceKinds: [RouteSourceKind] { RouteSourceKind.allCases }
+
+    public func sourceKindLabel(_ kind: RouteSourceKind) -> String {
+        switch kind {
+        case .device: l10n(.sourceDevice)
+        case .app: l10n(.sourceApp)
+        }
+    }
+
+    /// Running audio apps, playing first, then by name; an app chosen with the open panel is appended.
+    public var appOptions: [AppOption] {
+        var apps = controller.pickableApps
+        if let chosen = newRouteApp, !apps.contains(where: { $0.bundleID == chosen.bundleID }) {
+            apps.append(chosen)
+        }
+        return apps.map(option)
+    }
+
+    private func option(for app: AudioApp) -> AppOption {
+        AppOption(
+            id: app.bundleID,
+            name: app.name,
+            bundleURL: app.bundleURL ?? appLocator.applicationURL(bundleID: app.bundleID),
+            isPlaying: app.isRunningOutput,
+            iconAccessibilityLabel: l10n(.appIconAccessibility, app.name)
+        )
+    }
+
+    public var newRouteAppBundleID: String? { newRouteApp?.bundleID }
+
+    /// Picks a running app from `appOptions`.
+    public func selectApp(bundleID: String) {
+        guard let app = controller.pickableApps.first(where: { $0.bundleID == bundleID })
+            ?? newRouteApp.flatMap({ $0.bundleID == bundleID ? $0 : nil })
+        else { return }
+        newRouteApp = app
+        newRouteAppRefusal = nil
+    }
+
+    /// An app chosen with the open panel; refuses Sixfold itself and bundles without an id.
+    @discardableResult
+    public func selectApp(url: URL) -> Bool {
+        switch chosenApp(url: url) {
+        case .success(let app):
+            newRouteApp = app
+            newRouteAppRefusal = nil
+            return true
+        case .failure(let refusal):
+            newRouteAppRefusal = refusal.text
+            return false
+        }
+    }
+
+    private struct AppRefusal: Error {
+        let text: String
+    }
+
+    /// The app of a bundle chosen with the open panel (its running instance when there is one), or why it is refused.
+    private func chosenApp(url: URL) -> Result<AudioApp, AppRefusal> {
+        guard let app = AudioApp.forBundle(url: url) else {
+            return .failure(AppRefusal(text: l10n(.appRefusedNoBundleID)))
+        }
+        guard app.bundleID != ownBundleID else {
+            return .failure(AppRefusal(text: l10n(.appRefusedSelf)))
+        }
+        return .success(controller.runningApp(bundleID: app.bundleID) ?? app)
+    }
+
+    public var chooseAppLabel: String { l10n(.settingsChooseApp) }
+    public var openPanelMessage: String { l10n(.openPanelMessage) }
+    public var openPanelPrompt: String { l10n(.openPanelPrompt) }
+    public var appOutputOptions: [AppOutputBehavior] { AppOutputBehavior.allCases }
+
+    public func appOutputLabel(_ behavior: AppOutputBehavior) -> String {
+        text.appOutputLabel(behavior)
+    }
+
+    public var openPrivacySettingsLabel: String { l10n(.openPrivacySettings) }
+    public var privacySettingsURL: URL { PrivacySettings.audioCaptureURL }
 
     public func removeRoute(_ key: RouteKey) {
         controller.removeRoute(key)
@@ -167,9 +327,14 @@ public final class SettingsWindowModel {
         isRouteEnabled ? l10n(.settingsLockedRoute) : nil
     }
 
+    /// On an app route this switches the source to the device.
     public func setRouteInput(uid: String) {
         guard let key = selectedRouteKey else { return }
-        changeDevices(key, inputUID: uid, outputUID: key.outputUID)
+        if key.isApp {
+            setRouteSource(.device(uid: uid))
+        } else {
+            changeDevices(key, inputUID: uid, outputUID: key.outputUID)
+        }
     }
 
     public func setRouteOutput(uid: String) {
@@ -179,7 +344,101 @@ public final class SettingsWindowModel {
 
     public var routeStatusText: String {
         guard let key = selectedRouteKey else { return l10n(.statusOff) }
-        return text.routeStatus(isEnabled: controller.isEnabled(key), stats: controller.stats(for: key), mode: controller.preferences(for: key).mode)
+        return status(key)
+    }
+
+    // MARK: Selected app route
+
+    public var isAppRoute: Bool { selectedRouteKey?.isApp ?? false }
+
+    /// App routes have no input map editor: their map follows the tapped device.
+    public var showsInputMapEditor: Bool { selectedRouteKey.map { !$0.isApp } ?? false }
+
+    public var routeAppName: String? {
+        selectedRouteKey.flatMap { $0.isApp ? controller.displayName(uid: $0.inputUID) : nil }
+    }
+
+    /// The running app's bundle, else the installed app found by bundle id; nil = generic app icon.
+    public var routeAppBundleURL: URL? {
+        guard let bundleID = selectedRouteKey?.appBundleID else { return nil }
+        return controller.runningApp(bundleID: bundleID)?.bundleURL ?? appLocator.applicationURL(bundleID: bundleID)
+    }
+
+    public var routeAppIconAccessibilityLabel: String? {
+        routeAppName.map { l10n(.appIconAccessibility, $0) }
+    }
+
+    public var routeAppOutput: AppOutputBehavior {
+        selectedRouteKey.map { controller.preferences(for: $0).appOutput } ?? .muteWhileRouted
+    }
+
+    /// Applies live; no need to disable the route.
+    public func setRouteAppOutput(_ behavior: AppOutputBehavior) {
+        guard let key = selectedRouteKey else { return }
+        controller.setAppOutput(behavior, for: key)
+    }
+
+    /// "UMC 1820: 8 channels" while the app's tap exists.
+    public var tappedDeviceSummary: String? {
+        guard let key = selectedRouteKey, let info = controller.tapInfo(for: key) else { return nil }
+        return text.tappedDeviceSummary(device: controller.displayName(uid: info.deviceUID), channels: info.channels)
+    }
+
+    public var routeDoublePlaybackWarning: String? {
+        guard let key = selectedRouteKey, key.isApp else { return nil }
+        return RouteNotes.warning(for: key, controller: controller, text: text)
+    }
+
+    public var routeMutedByOtherNote: String? {
+        selectedRouteKey.flatMap { RouteNotes.mutedByOtherRoute(for: $0, controller: controller, text: text) }
+    }
+
+    /// The route message comes with the button that opens the audio capture privacy pane.
+    public var routeOpensPrivacySettings: Bool {
+        guard let key = selectedRouteKey else { return false }
+        return controller.routeMessages[key]?.opensPrivacySettings ?? false
+    }
+
+    /// Switches the selected (disabled) route between a device and an app source.
+    public func setRouteSource(_ source: RouteSource) {
+        guard let key = selectedRouteKey, let newKey = controller.changeSource(of: key, to: source), newKey != key else { return }
+        select(.route(newKey))
+    }
+
+    /// The kind the route page's source picker shows: a pending switch, else the selected route's source.
+    public var routeSourceKind: RouteSourceKind {
+        routeSourceKindDraft ?? (isAppRoute ? .app : .device)
+    }
+
+    /// Only shows the pickers of `kind`; the route changes once a device or app is chosen.
+    public func setRouteSourceKind(_ kind: RouteSourceKind) {
+        guard let key = selectedRouteKey, controller.canEditRoute(key), kind != .app || canChooseAppSource else { return }
+        routeSourceKindDraft = kind == (key.isApp ? .app : .device) ? nil : kind
+        routeAppRefusal = nil
+    }
+
+    /// Running audio apps for the route page's app picker, playing first, then by name.
+    public var routeAppOptions: [AppOption] {
+        controller.pickableApps.map(option)
+    }
+
+    public func setRouteApp(bundleID: String) {
+        guard let app = controller.pickableApps.first(where: { $0.bundleID == bundleID }) else { return }
+        setRouteSource(.app(bundleID: app.bundleID, name: app.name))
+    }
+
+    /// An app chosen with the open panel on the route page; refuses Sixfold itself and bundles without an id.
+    @discardableResult
+    public func setRouteApp(url: URL) -> Bool {
+        switch chosenApp(url: url) {
+        case .success(let app):
+            routeAppRefusal = nil
+            setRouteSource(.app(bundleID: app.bundleID, name: app.name))
+            return true
+        case .failure(let refusal):
+            routeAppRefusal = refusal.text
+            return false
+        }
     }
 
     /// The last route message, else why the route cannot be switched on.
@@ -202,7 +461,8 @@ public final class SettingsWindowModel {
     }
 
     public var routeFeedbackWarning: String? {
-        selectedRouteKey.flatMap { text.feedbackWarning(controller.feedbackChannels(for: $0)) }
+        guard let key = selectedRouteKey, !key.isApp else { return nil }
+        return text.feedbackWarning(controller.feedbackChannels(for: key))
     }
 
     public var inputMap: InputChannelMap {
@@ -458,6 +718,15 @@ public final class SettingsWindowModel {
         case .output(let uid): controller.setMeterTarget(.output(uid))
         case nil: controller.setMeterTarget(nil)
         }
+    }
+
+    private func status(_ key: RouteKey) -> String {
+        text.routeStatus(
+            isEnabled: controller.isEnabled(key),
+            stats: controller.stats(for: key),
+            mode: controller.preferences(for: key).mode,
+            appWait: controller.appWait(for: key)
+        )
     }
 
     private func routeLabel(_ key: RouteKey) -> String {

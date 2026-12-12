@@ -22,6 +22,8 @@ int32_t validateDetectHold(float seconds);
 
 // Device independent: parameter ranges, then output map duplicates, then input role duplicates.
 int32_t validateRouteConfig(const SfRouteConfig* config);
+// Extras (SF_INPUT_EXTRA_ROLES entries) equal to L, R or another extra; L == R is allowed.
+int32_t validateInputRoles(std::uint32_t left, std::uint32_t right, const std::uint32_t* extra);
 
 // SF_ERR_DEVICE_NOT_FOUND unless the device exists, is alive and carries the UID.
 int32_t validatePresence(const std::optional<DeviceDescription>& device, const std::string& uid);

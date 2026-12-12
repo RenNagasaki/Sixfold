@@ -1,13 +1,16 @@
 # Sixfold
 <!-- developer-index: v1 -->
-As of: 2026-12-10
+As of: 2026-12-12
 
 - Product: open-source macOS menu bar app that upmixes stereo to 5.1 in real time and passes real 5.1/7.1
-  input through (auto-detected, manual override) (AGPL-3.0). Several routes (input -> output device) run at once,
-  summed per output device through a peak limiter, and restart by themselves after hot-plug or format changes.
+  input through (auto-detected, manual override) (AGPL-3.0). Several routes (input device or one running app ->
+  output device) run at once, summed per output device through a peak limiter, and restart by themselves after
+  hot-plug, format changes or the app quitting and coming back.
 - Users: people who route desktop audio through virtual devices (Loopback, BlackHole) to a 5.1 interface.
 - Stack: C++20 DSP core and engine (CMake + SwiftPM), Swift (tools 6.0) / SwiftUI app, macOS 14.2+, arm64.
-- System boundary: CoreAudio HAL only (device list, IOProcs, property listeners); no network; per-app capture via process taps is planned (M3.5).
+- System boundary: CoreAudio HAL only (device list, process objects, IOProcs, property listeners, private process
+  taps and tap aggregates for per-app capture, implemented in M3.5; app routes need macOS 14.4+); TCC microphone
+  (device routes) and audio capture (app routes); no network.
 
 ## Units
 
@@ -15,7 +18,7 @@ As of: 2026-12-10
 |---|---|---|
 | `Sources/SixfoldCore` | C++ DSP core, no OS dependency, headers `include/sixfold/*.hpp` | `Sources/SixfoldCore/CLAUDE.md` |
 | `Sources/SixfoldEngine` | C++ engine on the HAL: routes, output buses, control queue, restart policy; C API `include/sixfold_engine.h` (only interface to Swift) | `Sources/SixfoldEngine/CLAUDE.md`, `Sources/SixfoldEngine/include/CLAUDE.md` |
-| `Sources/SixfoldKit` | Swift protocols + implementations: engine wrapper, routes controller, device catalog, settings (`settings.v3` JSON, M1/M2 migration), soak log, menu and settings-window models, display texts, L10n | `Sources/SixfoldKit/CLAUDE.md` |
+| `Sources/SixfoldKit` | Swift protocols + implementations: engine wrapper, routes controller (per-route tap operation chain), device catalog, app process catalog, process tap system and manager (app routes, capture probe), settings (`settings.v3` JSON, M1/M2 migration), soak log, menu and settings-window models, display texts, L10n | `Sources/SixfoldKit/CLAUDE.md`, `Sources/SixfoldKit/app-routes.md` |
 | `Sources/SixfoldApp` | SwiftUI `MenuBarExtra` (route list) + settings window, wires Kit implementations by constructor injection | `Sources/SixfoldKit/CLAUDE.md` |
 | `tools/render` | `sixfold-render`: offline upmix of a stereo WAV to 6 channels (CMake only) | - |
 
@@ -58,6 +61,11 @@ Tests: `Tests/CoreTests`, `Tests/EngineTests` (doctest, vendored in `ThirdParty/
 - Microphone permission (TCC) is bound to the code signature. Ad-hoc rebuilds may re-prompt or keep a stale
   grant: `tccutil reset Microphone dev.sixfold.Sixfold`. `swift run` attributes the permission to the
   terminal, not the app; test permission flows with the assembled app. The bundle id is a placeholder.
+- Audio capture permission (TCC `AudioCapture`, app routes): `tccutil reset AudioCapture dev.sixfold.Sixfold`; every
+  new ad-hoc signature asks again. The app must be registered with LaunchServices (an app under `/private/tmp`
+  cannot be added to the privacy list), so manual tests run from `dist/`. Launch test builds from your own terminal
+  (`open dist/Sixfold.app`). In the M3.5 manual test the preferences daemon served an empty settings domain for
+  Sixfold until `killall -u $USER cfprefsd` (cause unknown).
 - M6 (signed, hardened runtime) needs the `com.apple.security.device.audio-input` entitlement.
 - Intel/universal binary is not built (M6).
 - The 1 ms callback-jitter drift test only meets 5 ppm from 30 s on: physical limit of the fill noise.
@@ -77,4 +85,11 @@ Recipes (change type -> artifact chain):
 - New stat: append to `SfStats` (per route; a counter also needs its restart base in `engine.cpp` `Counters`) or
   `SfOutputStats` (per output) -> engine fills it -> Kit `RouteStats`/`OutputStats` -> `DisplayText` counter row +
   soak CSV column.
+- New source kind: `RouteKey` input UID scheme + `isApp`-style accessor (`SixfoldSettings.swift`) and its
+  preference fields -> HAL layer behind a `Sendable` protocol with a fake (`ProcessTapSystem.swift`,
+  `Tests/SixfoldKitTests/TapFakes.swift`; filter its own devices in `AudioDeviceCatalog` before listeners) ->
+  manager that only computes and reports events (`ProcessTapManager.swift`) -> `RoutesController` (engine input UID,
+  enable blockers, operation chain, statuses, `RouteSource`) -> `SixfoldApp.swift` injection (`Unavailable*` below
+  the OS minimum) -> `SettingsWindowModel` source kind + `MenuModel` + `DisplayText` -> add-route sheet and route
+  page (`Sources/SixfoldApp`) + `Localizable.strings` (en, de) -> Kit tests -> `Sources/SixfoldKit/app-routes.md`.
 - New UI string: key in both `Sources/SixfoldKit/Resources/*.lproj/Localizable.strings`, accessed via `L10n`.

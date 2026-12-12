@@ -127,6 +127,30 @@ void pause() {
     std::this_thread::sleep_for(std::chrono::microseconds(500));
 }
 
+std::uint8_t wiredMaskFor(const SfRouteConfig& config) {
+    std::uint8_t mask = Route::kStereoMask;
+    for (std::size_t i = 0; i < SF_INPUT_EXTRA_ROLES; ++i) {
+        if (config.input_extra[i] != SF_CHANNEL_NONE) {
+            mask = static_cast<std::uint8_t>(mask | (1u << (i + 2)));
+        }
+    }
+    return mask;
+}
+
+bool anySample(const std::array<float*, SF_INPUT_ROLES>& roles, std::size_t frames) {
+    for (const float* role : roles) {
+        if (role == nullptr) {
+            continue;
+        }
+        for (std::size_t i = 0; i < frames; ++i) {
+            if (role[i] != 0.0f) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 }
 
 struct Engine::Counters {
@@ -140,6 +164,7 @@ struct Engine::Counters {
     std::uint64_t inputSeamFades = 0;
     std::uint64_t outputGapFades = 0;
     std::uint64_t inputSeamsSkipped = 0;
+    std::uint64_t inputSignalCycles = 0;
 
     Counters& operator+=(const Counters& o) {
         underruns += o.underruns;
@@ -152,6 +177,7 @@ struct Engine::Counters {
         inputSeamFades += o.inputSeamFades;
         outputGapFades += o.outputGapFades;
         inputSeamsSkipped += o.inputSeamsSkipped;
+        inputSignalCycles += o.inputSignalCycles;
         return *this;
     }
 };
@@ -185,6 +211,7 @@ struct Engine::LiveRoute {
         c.inputSeamFades = r.inputSeamFades;
         c.outputGapFades = r.outputGapFades;
         c.inputSeamsSkipped = r.inputSeamsSkipped;
+        c.inputSignalCycles = inputSignalCycles.load(std::memory_order_relaxed);
         return c;
     }
 
@@ -203,6 +230,7 @@ struct Engine::LiveRoute {
     std::atomic<double> inputRateScalar{0.0};
     std::atomic<std::uint64_t> inputCallbacks{0};
     std::atomic<std::uint64_t> inputOverloads{0};
+    std::atomic<std::uint64_t> inputSignalCycles{0};
     std::atomic<double> startSec{kNotStarted};
     SampleTimeTracker inputClock;
 };
@@ -364,6 +392,7 @@ void Engine::onInputCycle(void* ctx, const IOCycle& cycle) {
     }
     r.pendingSeam = false;
     const double rate = r.route.format().inputRate;
+    bool signal = false;
     for (std::size_t first = 0; first < cycle.frames; first += r.maxBlock) {
         const std::size_t frames = std::min<std::size_t>(r.maxBlock, cycle.frames - first);
         for (std::size_t role = 0; role < SF_INPUT_ROLES; ++role) {
@@ -371,9 +400,14 @@ void Engine::onInputCycle(void* ctx, const IOCycle& cycle) {
                 copyChannel(*cycle.input, r.inputs[role], first, frames, r.inputRoles[role]);
             }
         }
+        signal = signal || anySample(r.inputRoles, frames);
         const double remaining = static_cast<double>(cycle.frames - first - frames);
         r.route.push(r.inputRoles.data(), frames, cycle.nowSec - remaining / rate, seam);
         seam = false;
+    }
+    if (signal) {
+        r.inputSignalCycles.store(r.inputSignalCycles.load(std::memory_order_relaxed) + 1,
+                                  std::memory_order_relaxed);
     }
 }
 
@@ -793,10 +827,7 @@ void Engine::startRoute(RouteRecord& route) {
     route.slot = slot;
 }
 
-void Engine::interruptRoute(RouteRecord& route, int32_t reason) {
-    if (!route.active) {
-        return;
-    }
+void Engine::detachRoute(RouteRecord& route) {
     LiveRoute& live = *route.live;
     OutputBus& bus = *route.bus;
     live.route.requestStop();
@@ -819,11 +850,29 @@ void Engine::interruptRoute(RouteRecord& route, int32_t reason) {
     backend_->destroyIOProc(*live.inputProc);
     live.inputProc.reset();
     route.active = false;
+}
+
+void Engine::interruptRoute(RouteRecord& route, int32_t reason) {
+    if (!route.active) {
+        return;
+    }
+    detachRoute(route);
     route.interrupted = true;
     std::lock_guard registry(registry_);
     route.activePublished = false;
     route.waitState = waitStateFor(reason);
     route.lastInterruption = reason;
+}
+
+void Engine::rebuildRoute(RouteRecord& route) {
+    detachRoute(route);
+    {
+        std::lock_guard registry(registry_);
+        route.activePublished = false;
+        route.waitState = SF_ROUTE_WAITING_DEVICE;
+    }
+    startRoute(route);
+    updateRetryTimer();
 }
 
 void Engine::interruptBus(OutputBus& bus, int32_t reason) {
@@ -1144,11 +1193,7 @@ int32_t Engine::addRouteOnControl(const SfRouteConfig& config, const std::string
     record->outputUid = outputUid;
     record->config = config;
     record->bus = bus;
-    for (std::size_t i = 0; i < SF_INPUT_EXTRA_ROLES; ++i) {
-        if (config.input_extra[i] != SF_CHANNEL_NONE) {
-            record->wiredMask = static_cast<std::uint8_t>(record->wiredMask | (1u << (i + 2)));
-        }
-    }
+    record->wiredMask = wiredMaskFor(config);
     RouteRecord& added = *record;
     {
         std::lock_guard registry(registry_);
@@ -1258,6 +1303,38 @@ int32_t Engine::setRouteDetectHold(SfRouteId id, float seconds) {
     });
 }
 
+int32_t Engine::setRouteInputMap(SfRouteId id, std::uint32_t left, std::uint32_t right,
+                                 const std::uint32_t* extra) {
+    std::array<std::uint32_t, SF_INPUT_EXTRA_ROLES> extras;
+    extras.fill(SF_CHANNEL_NONE);
+    if (extra != nullptr) {
+        std::copy(extra, extra + SF_INPUT_EXTRA_ROLES, extras.begin());
+    }
+    if (validateInputRoles(left, right, extras.data()) != SF_OK) {
+        return SF_ERR_INVALID_ARGUMENT;
+    }
+    return onControl([&] {
+        auto it = routes_.find(id);
+        if (it == routes_.end()) {
+            return SF_ERR_ROUTE_NOT_FOUND;
+        }
+        RouteRecord& route = *it->second;
+        SfRouteConfig& config = route.config;
+        if (config.input_left == left && config.input_right == right &&
+            std::equal(extras.begin(), extras.end(), std::begin(config.input_extra))) {
+            return SF_OK;
+        }
+        config.input_left = left;
+        config.input_right = right;
+        std::copy(extras.begin(), extras.end(), std::begin(config.input_extra));
+        route.wiredMask = wiredMaskFor(config);
+        if (route.active) {
+            rebuildRoute(route);
+        }
+        return SF_OK;
+    });
+}
+
 int32_t Engine::setOutputBassManagement(const char* outputUid, std::uint32_t smallMask, float crossoverHz,
                                         float lfeGainDb) {
     if (outputUid == nullptr || validateBassManagement(smallMask, crossoverHz, lfeGainDb) != SF_OK) {
@@ -1346,6 +1423,7 @@ int32_t Engine::getRouteStats(SfRouteId id, SfStats& stats) {
     stats.input_seam_fades = c.inputSeamFades;
     stats.output_gap_fades = c.outputGapFades;
     stats.input_seams_skipped = c.inputSeamsSkipped;
+    stats.input_signal_cycles = c.inputSignalCycles;
     stats.output_overloads = bus.overloads.load(std::memory_order_relaxed);
     stats.output_rate_scalar = bus.rateScalar.load(std::memory_order_relaxed);
     stats.output_callbacks = bus.callbacks.load(std::memory_order_relaxed);

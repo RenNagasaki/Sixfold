@@ -31,6 +31,7 @@ let package = Package(
             name: "SixfoldKit",
             dependencies: ["SixfoldEngine"],
             path: "Sources/SixfoldKit",
+            exclude: ["CLAUDE.md", "app-routes.md"],
             resources: [.process("Resources")]
         ),
         .executableTarget(

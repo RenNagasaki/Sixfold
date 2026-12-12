@@ -130,14 +130,22 @@ private struct AddRouteView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(l10n(.settingsAddRoute)).font(.headline)
+            sourcePicker
             Form {
-                Picker(l10n(.inputDevice), selection: Binding(
-                    get: { model.newRouteInputUID },
-                    set: { model.newRouteInputUID = $0 }
-                )) {
-                    OptionalDeviceOptionsContent(l10n: l10n, options: model.inputOptions)
+                if model.newRouteSourceKind == .app {
+                    AppOutputPicker(model: model, selection: Binding(
+                        get: { model.newRouteAppOutput },
+                        set: { model.newRouteAppOutput = $0 }
+                    ))
+                } else {
+                    Picker(l10n(.inputDevice), selection: Binding(
+                        get: { model.newRouteInputUID },
+                        set: { model.newRouteInputUID = $0 }
+                    )) {
+                        OptionalDeviceOptionsContent(l10n: l10n, options: model.inputOptions)
+                    }
+                    .accessibilityLabel(l10n(.inputDevice))
                 }
-                .accessibilityLabel(l10n(.inputDevice))
                 Picker(l10n(.outputDevice), selection: Binding(
                     get: { model.newRouteOutputUID },
                     set: { model.newRouteOutputUID = $0 }
@@ -155,8 +163,7 @@ private struct AddRouteView: View {
             HStack {
                 Spacer()
                 Button(l10n(.settingsCancel), role: .cancel) {
-                    model.newRouteInputUID = nil
-                    model.newRouteOutputUID = nil
+                    model.resetAddRouteDraft()
                     isPresented = false
                 }
                 .keyboardShortcut(.cancelAction)
@@ -170,6 +177,26 @@ private struct AddRouteView: View {
             }
         }
         .padding(20)
-        .frame(width: 420)
+        .frame(width: 460)
+        .onAppear { model.resetAddRouteDraft() }
+    }
+
+    @ViewBuilder
+    private var sourcePicker: some View {
+        SourceKindPicker(model: model, selection: Binding(
+            get: { model.newRouteSourceKind },
+            set: { model.newRouteSourceKind = $0 }
+        ))
+        if model.newRouteSourceKind == .app, model.canChooseAppSource {
+            AppPickerList(
+                model: model,
+                options: model.appOptions,
+                selection: Binding(
+                    get: { model.newRouteAppBundleID },
+                    set: { if let bundleID = $0 { model.selectApp(bundleID: bundleID) } }
+                ),
+                choose: { model.selectApp(url: $0) }
+            )
+        }
     }
 }

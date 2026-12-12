@@ -45,6 +45,7 @@ public:
     int32_t setRouteIntensity(SfRouteId route, float intensity);
     int32_t setRouteMode(SfRouteId route, int32_t mode);
     int32_t setRouteDetectHold(SfRouteId route, float seconds);
+    int32_t setRouteInputMap(SfRouteId route, std::uint32_t left, std::uint32_t right, const std::uint32_t* extra);
     int32_t setOutputBassManagement(const char* outputUid, std::uint32_t smallMask, float crossoverHz,
                                     float lfeGainDb);
     int32_t setOutputTestTone(const char* outputUid, int32_t channel);
@@ -99,7 +100,9 @@ private:
     void retryAll();
     void startBus(OutputBus& bus);
     void startRoute(RouteRecord& route);
+    void detachRoute(RouteRecord& route);
     void interruptRoute(RouteRecord& route, int32_t reason);
+    void rebuildRoute(RouteRecord& route);
     void interruptBus(OutputBus& bus, int32_t reason);
     void interruptUid(const std::string& uid, int32_t reason);
     void sweepLost();

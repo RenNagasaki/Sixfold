@@ -12,6 +12,29 @@ public struct RouteKey: Hashable, Codable, Sendable, CustomStringConvertible {
     }
 
     public var description: String { "\(inputUID) -> \(outputUID)" }
+
+    /// Input UID prefix of an app route: `sixfold.app:<bundle id>`.
+    public static let appInputPrefix = "sixfold.app:"
+
+    public static func app(bundleID: String, outputUID: String) -> RouteKey {
+        RouteKey(inputUID: appInputUID(bundleID: bundleID), outputUID: outputUID)
+    }
+
+    public static func appInputUID(bundleID: String) -> String {
+        appInputPrefix + bundleID
+    }
+
+    /// The bundle id of an app input UID, nil for a device UID.
+    public static func appBundleID(inputUID: String) -> String? {
+        guard inputUID.hasPrefix(appInputPrefix) else { return nil }
+        let id = String(inputUID.dropFirst(appInputPrefix.count))
+        return id.isEmpty ? nil : id
+    }
+
+    /// nil for a device route.
+    public var appBundleID: String? { Self.appBundleID(inputUID: inputUID) }
+
+    public var isApp: Bool { appBundleID != nil }
 }
 
 /// A route in the ordered route list, with the device names last seen in the catalog.
@@ -35,12 +58,21 @@ public struct RoutePreferences: Equatable, Codable, Sendable {
     public var mode: RouteMode
     public var detectHold: Float
     public var intensity: Float
+    /// App routes only: what happens to the app's own output while the route runs.
+    public var appOutput: AppOutputBehavior
 
-    public init(inputMap: InputChannelMap? = nil, mode: RouteMode, detectHold: Float, intensity: Float) {
+    public init(
+        inputMap: InputChannelMap? = nil,
+        mode: RouteMode,
+        detectHold: Float,
+        intensity: Float,
+        appOutput: AppOutputBehavior = .muteWhileRouted
+    ) {
         self.inputMap = inputMap
         self.mode = mode
         self.detectHold = Self.clampedHold(detectHold)
         self.intensity = Self.clampedIntensity(intensity)
+        self.appOutput = appOutput
     }
 
     public static var defaults: RoutePreferences {
@@ -67,7 +99,7 @@ public struct RoutePreferences: Equatable, Codable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case inputMap, mode, detectHold, intensity
+        case inputMap, mode, detectHold, intensity, appOutput
     }
 
     public init(from decoder: Decoder) throws {
@@ -76,7 +108,8 @@ public struct RoutePreferences: Equatable, Codable, Sendable {
             inputMap: try container.decodeIfPresent(InputChannelMap.self, forKey: .inputMap),
             mode: try container.decode(RouteMode.self, forKey: .mode),
             detectHold: try container.decode(Float.self, forKey: .detectHold),
-            intensity: try container.decode(Float.self, forKey: .intensity)
+            intensity: try container.decode(Float.self, forKey: .intensity),
+            appOutput: try container.decodeIfPresent(AppOutputBehavior.self, forKey: .appOutput) ?? .muteWhileRouted
         )
     }
 }
@@ -197,8 +230,8 @@ public struct SixfoldSettings: Equatable, Codable, Sendable {
         routes.removeAll { $0.key == key }
     }
 
-    /// Changes the devices of a route in place. Stored preferences of the new key win; otherwise the old ones
-    /// carry over, without the input map when the input device changed.
+    /// Changes the devices or the source of a route in place. Stored preferences of the new key win; otherwise the
+    /// old ones carry over, without the input map when the input changed (also between a device and an app).
     public mutating func replaceRoute(_ key: RouteKey, with route: RouteDefinition) throws(SettingsError) {
         guard let index = routes.firstIndex(where: { $0.key == key }) else { return }
         if let error = validate(route.key, ignoring: key) {

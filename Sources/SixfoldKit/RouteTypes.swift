@@ -366,6 +366,8 @@ public struct RouteStats: Equatable, Sendable {
     public var lastInterruption: RouteInterruption?
     /// Error of the last failed (re)start attempt; nil after a successful one.
     public var lastError: EngineError?
+    /// Input cycles in which a wired role carried a non-zero sample (audio capture heuristic).
+    public var inputSignalCycles: UInt64 = 0
 
     public init() {}
 
@@ -404,6 +406,7 @@ public struct RouteStats: Equatable, Sendable {
         restarts = c.restarts
         lastInterruption = RouteInterruption(raw: c.last_interruption)
         lastError = EngineError(code: c.last_error)
+        inputSignalCycles = c.input_signal_cycles
     }
 }
 

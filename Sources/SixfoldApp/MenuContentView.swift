@@ -71,8 +71,14 @@ struct MenuContentView: View {
             if let message = row.messageText {
                 HintText(text: message)
             }
+            if row.opensPrivacySettings {
+                PrivacySettingsButton(label: model.openPrivacySettingsLabel, url: model.privacySettingsURL)
+            }
             if let warning = row.warningText {
                 HintText(text: warning)
+            }
+            if let note = row.noteText {
+                HintText(text: note, color: .secondary)
             }
         }
     }

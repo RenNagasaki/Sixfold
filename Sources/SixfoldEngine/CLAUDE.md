@@ -7,7 +7,9 @@ Root: [CLAUDE.md](../../CLAUDE.md). C API (calls, errors, states, stats, validat
   UID: output IOProc, `OutputMix`, output map, bass settings, test tone, 8 atomic route slots
   (`std::atomic<LiveRoute*>`), an epoch. `LiveRoute` = one prepared run of a route: `Route`, scratch blocks, its own
   input IOProc (ctx = the LiveRoute). Two routes from one input device = two input IOProcs; input == output device =
-  an input and an output IOProc on one device.
+  an input and an output IOProc on one device. App routes (M3.5): the Kit passes its private tap aggregate UID
+  (`sixfold.apptap:<bundle id>|<output UID>`) as the input UID; the engine treats it as an ordinary input device,
+  so app quit, relaunch and rate changes go through the normal restart policy.
 - Output cycle: zero the device buffers, per bus chunk `OutputMix::begin`, `Route::pull` of every non-null slot into
   its scratch + `add`, `finish`, write the mapped channels. The output-gap flag goes to every route's `pull`. Bus
   chunk = output buffer range max clamped to `Route::kMaxBlockFrames`; every route on the bus is prepared with
@@ -41,6 +43,12 @@ Root: [CLAUDE.md](../../CLAUDE.md). C API (calls, errors, states, stats, validat
   the bounded silence waits on route removal. Test hooks in `engine_internal.hpp` (`createWithBackend(backend,
   timer)`, `drainEvents`, `listenerContextCount`, `setOutputCycleHook`); `FakeBackend` records the dispatch queue
   label of every call.
+- IOProc client blocks: `CoreAudioBackend` never frees one. `destroyIOProc` retires it (`IOProcSlot` in
+  `io_proc_slot.hpp`: atomic active flag, calls after `retire()` are ignored) and keeps it in `retired_` until the
+  backend is destroyed, because the HAL called an IOProc after its block was freed when a tap aggregate was
+  destroyed under a running route (crash in the M3.5 manual test). A failed `AudioDeviceStop` or
+  `AudioDeviceDestroyIOProcID` is logged with `os_log` (subsystem `dev.sixfold.engine`, category `backend`); the
+  `'!dev'` of a destroy after a tap aggregate is gone is expected and harmless.
 
 ## Device watches and restart policy
 - One watch per device UID used by any route (input or output), kept in sync with the route set (`syncWatches`):
@@ -63,11 +71,17 @@ Root: [CLAUDE.md](../../CLAUDE.md). C API (calls, errors, states, stats, validat
   bass management of the bus on every route, the bus test tone on the new `OutputMix`. Counters: `Route::prepare`
   zeroes the route counters, so the record keeps a base per route id (added up at every swap) and `get_route_stats`
   reports base + live. A restart = successful start after an interruption.
+- Input map rebuild (`set_route_input_map` on an active route, `rebuildRoute`): `detachRoute` (the fade and unlink
+  part shared with `interruptRoute`) without setting `interrupted` or `last_interruption`, then `startRoute` at once
+  on the control queue, then `updateRetryTimer`. A failed start leaves the route waiting with `interrupted` false,
+  so its later start counts no restart.
 
 ## Input roles and discontinuities (M2)
 - `LiveRoute` keeps a channel location and a planar scratch block per wired role; unwired roles are null pointers in
-  the `roles8` array passed to `Route::push`. The wired mask (L/R plus every non-NONE extra) goes to
+  the `roles8` array passed to `Route::push`. The wired mask (L/R plus every non-NONE extra, `wiredMaskFor`) goes to
   `Route::prepare` (the engine uses only the role API).
+- `input_signal_cycles`: the input IOProc scans the copied role blocks of the cycle (wired roles only) for a sample
+  `!= 0.0f` and bumps a relaxed atomic in `LiveRoute` once per such cycle; `Counters` carries it across restarts.
 - `SampleTimeTracker::observe` returns whether the cycle starts after a gap. Input: the gap is passed as
   `seamBefore` of the first chunk; a cycle with `input == nullptr` (or 0 frames) leaves a pending seam for the next
   push. Output: the gap is passed as `gapBefore` of the first chunk (pending across a cycle without buffers).
@@ -80,7 +94,7 @@ Root: [CLAUDE.md](../../CLAUDE.md). C API (calls, errors, states, stats, validat
   an immediate row for a route that is new in the log or whose discontinuity, mode-switch, seam-fade, seam-skip,
   gap-fade, restart or limiter-engagement counter increased. Columns: `input_uid,output_uid` (RFC 4180 quoted),
   `timestamp,state`, the M1/M2 stats columns, then `restarts,limiter_engagements,limiter_max_reduction_db` (limiter
-  values of the route's output).
+  values of the route's output), then `input_signal_cycles` (M3.5, last column).
 - Reference measurement (manual check of a few minutes, not a soak; virtual 6 ch device -> USB interface, 48 kHz,
   512-frame buffers): drift +0.2 ppm, ratio 1.000000, internal latency 24 ms (256-frame buffers would give about 12
   ms), all counters 0.

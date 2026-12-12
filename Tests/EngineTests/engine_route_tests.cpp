@@ -682,7 +682,14 @@ TEST_CASE("engine input and output cycles with three routes on a bus do not allo
         inputs.push_back(rig.inputProcs(id).at(0));
     }
     const IOProcHandle output = rig.outputProcs(kOut).at(0);
-    FakeBufferList in(std::vector<StreamDescription>{float32Stream(2, true)}, kFrames);
+    const std::vector<StreamDescription> inputStreams{float32Stream(2, true)};
+    FakeBufferList in(inputStreams, kFrames);
+    for (const ChannelLocation& location : mapChannels(inputStreams)) {
+        for (std::uint32_t i = 0; i < kFrames; ++i) {
+            in.sample(location, i) = sine(i, 440.0, 0.3);
+        }
+    }
+    const std::uint64_t signalBefore = rig.stats(1).input_signal_cycles;
     FakeBufferList out(std::vector<StreamDescription>{float32Stream(8, false)}, kFrames);
     const IOCycle inputCycle{in.get(), nullptr, kFrames, 1.0, 0.0, 0.0, 1.0};
     const IOCycle outputCycle{nullptr, out.get(), kFrames, 1.0, 0.0, 0.0, 1.0};
@@ -699,6 +706,7 @@ TEST_CASE("engine input and output cycles with three routes on a bus do not allo
         CHECK(scope.deallocations() == 0);
     }
     CHECK(ran);
+    CHECK(rig.stats(1).input_signal_cycles == signalBefore + 50);
 }
 
 TEST_CASE("engine bus cycle time with 8 routes (reported)") {

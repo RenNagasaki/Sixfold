@@ -4,6 +4,7 @@
 #include <CoreAudio/HostTime.h>
 
 #include <CoreFoundation/CoreFoundation.h>
+#include <os/log.h>
 
 #include <cmath>
 #include <string>
@@ -102,6 +103,11 @@ bool hasBuffers(const AudioBufferList* list) {
 
 }
 
+static os_log_t engineLog() {
+    static os_log_t log = os_log_create("dev.sixfold.engine", "backend");
+    return log;
+}
+
 CoreAudioBackend::~CoreAudioBackend() {
     std::lock_guard lock(mutex_);
     for (auto& [token, listener] : listeners_) {
@@ -183,7 +189,7 @@ OSStatus CoreAudioBackend::ioProc(AudioObjectID, const AudioTimeStamp* now, cons
     const AudioTimeStamp* stamp = cycle.input != nullptr ? inputTime : outputTime;
     cycle.rateScalar =
         stamp != nullptr && (stamp->mFlags & kAudioTimeStampRateScalarValid) != 0 ? stamp->mRateScalar : 0.0;
-    proc.callback(proc.ctx, cycle);
+    proc.slot.invoke(cycle);
     return noErr;
 }
 
@@ -191,10 +197,7 @@ std::optional<IOProcHandle> CoreAudioBackend::createIOProc(DeviceId id, IOProcCa
     if (callback == nullptr) {
         return std::nullopt;
     }
-    auto proc = std::make_unique<Proc>();
-    proc->device = id;
-    proc->callback = callback;
-    proc->ctx = ctx;
+    auto proc = std::make_unique<Proc>(id, callback, ctx);
     if (AudioDeviceCreateIOProcID(id, &CoreAudioBackend::ioProc, proc.get(), &proc->id) != noErr ||
         proc->id == nullptr) {
         return std::nullopt;
@@ -216,7 +219,13 @@ void CoreAudioBackend::destroyIOProc(IOProcHandle handle) {
         proc = std::move(it->second);
         procs_.erase(it);
     }
-    AudioDeviceDestroyIOProcID(proc->device, proc->id);
+    proc->slot.retire();
+    const OSStatus status = AudioDeviceDestroyIOProcID(proc->device, proc->id);
+    if (status != noErr) {
+        os_log_error(engineLog(), "AudioDeviceDestroyIOProcID device %u failed: %d", proc->device, status);
+    }
+    std::lock_guard lock(mutex_);
+    retired_.push_back(std::move(proc));
 }
 
 bool CoreAudioBackend::start(IOProcHandle handle) {
@@ -229,7 +238,10 @@ void CoreAudioBackend::stop(IOProcHandle handle) {
     std::lock_guard lock(mutex_);
     auto it = procs_.find(handle);
     if (it != procs_.end()) {
-        AudioDeviceStop(it->second->device, it->second->id);
+        const OSStatus status = AudioDeviceStop(it->second->device, it->second->id);
+        if (status != noErr) {
+            os_log_error(engineLog(), "AudioDeviceStop device %u failed: %d", it->second->device, status);
+        }
     }
 }
 

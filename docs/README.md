@@ -1,6 +1,6 @@
 # Sixfold documentation
 
-As of: 2026-12-10
+As of: 2026-12-12
 
 Documentation lives in the repo and is derived from the code. When code and this page disagree, the code
 wins and this page is fixed in the same change.
@@ -21,6 +21,9 @@ wins and this page is fixed in the same change.
 ```mermaid
 flowchart LR
     In[Input device<br/>virtual, 2-8 ch] -- input IOProc --> Det[Format detector]
+    AppSrc[App processes<br/>macOS 14.4+] --> Tap[Process tap<br/>private, on the tapped device]
+    Tap --> Agg[Private tap aggregate<br/>tap only]
+    Agg -- input IOProc --> Det
     Det --> Ring[Ring buffer<br/>+ fill estimator]
     Ring -- output IOProc --> Dip[Seam dip]
     Dip --> Res[Drift resampler]
@@ -41,13 +44,16 @@ flowchart LR
     Eng -. stats, meters .-> App
     Eng --- Ring
     Eng --- Sum
+    App -- tap build / teardown --> Tap
 ```
 
 ## Architecture decisions
 
 - **Routes:** each route = 1 input device (2-8 ch) -> 1 output device (2-8 ch), keyed by the two device UIDs;
-  input and output may be the same device. Inputs are audio devices (Loopback, BlackHole, ...), not per-app
-  capture. Several routes run at once; up to 8 routes on one output device are summed at unity gain in an
+  input and output may be the same device. Inputs are audio devices (Loopback, BlackHole, ...) or one app per
+  route (M3.5, macOS 14.4+): the Kit taps the app's processes (helpers included) on the output device the app
+  plays on with a private CoreAudio process tap and hands the engine a private tap-only aggregate device as an
+  ordinary input UID; by default the app is muted while routed. Several routes run at once; up to 8 routes on one output device are summed at unity gain in an
   output bus (one output IOProc per device, one input IOProc per route), followed by the test tone and a linked
   lookahead peak limiter (ceiling -0.1 dBFS sample peak, 1.5 ms lookahead, 100 ms release, bit-exact delay while
   nothing exceeds the ceiling) (M3). A same-device route whose input and output channels overlap shows a
@@ -57,8 +63,9 @@ flowchart LR
   is back (any AudioObjectID) or its format has been quiet for 200 ms; waiting routes are retried on every
   device event and every 2 s, without back-off. Routes on other devices are not touched.
 - **Engine (architecture A):** per-device HAL IOProcs, per-route lock-free ring buffer + adaptive
-  resampler whose drift control keeps the fill level centred. Rejected: aggregate devices (Apple drift
-  correction, shared sub-device issues), AU plugin in a paid host, own virtual driver now (later option).
+  resampler whose drift control keeps the fill level centred. Rejected: aggregate devices to combine hardware
+  devices (Apple drift correction, shared sub-device issues); a private tap-only aggregate is used only because it
+  is the only way to read a process tap. Also rejected: AU plugin in a paid host, own virtual driver now (later option).
 - **Stack:** DSP core = standalone C++ library, SwiftUI menu bar app on top, C API in between.
 - **Build:** SwiftPM for app and core; the C++ core also builds standalone with CMake (reuse for AU/driver).
 - **Upmix:** two latency modes. Video (time-domain matrix, about 24 ms internal at 512 buffers) first;
@@ -68,6 +75,11 @@ flowchart LR
   per route (M2). The passthrough stage is bit-exact (identity); end to end it is transparent within 1e-4
   because the drift resampler stays in the route. Upmix and passthrough crossfade over 100 ms; input seams
   (device gaps, overruns, discards) are dipped, output gaps faded in.
+- **App capture permission (M3.5):** the audio capture prompt blocks the thread that creates the first IOProc on a
+  tap aggregate, and while it is open the HAL blocks starting any device of the process. So a capture probe runs
+  off the main actor at every launch, and no route can be enabled until it returns. A denied tap reports no error
+  and delivers zeros; a heuristic on the engine's `input_signal_cycles` shows a hint with a button to the privacy
+  pane and rebuilds the tap every 5 s until signal arrives.
 - Sample rate follows the device. Devices stay running continuously; every transition fades (users hear
   clicks when a source starts with other routing tools).
 - **Verification without a hardware loopback cable:** per-channel test signals, meters, internal counters,
@@ -90,9 +102,11 @@ list, restarts routes automatically on a serial control queue (timers injected f
 everything through the C API `sixfold_engine.h`.
 
 **SixfoldKit** (`Sources/SixfoldKit/`): Swift layer: `CoreRouteEngine` wraps the C API, `CoreAudioDeviceCatalog`
-lists devices and follows their changes, `UserDefaultsSettingsStore` persists `SixfoldSettings` (route list,
+lists devices and follows their changes, `CoreAudioAppProcessCatalog` lists running apps with audio processes,
+`CoreAudioProcessTapSystem` creates and destroys taps and tap aggregates on its own serial queue,
+`CoreProcessTapManager` decides per app route which device to tap with which input map and reports changes, `UserDefaultsSettingsStore` persists `SixfoldSettings` (route list,
 settings per route and per output device) as JSON and migrates the M1/M2 keys once, `RoutesController` enables,
-configures and polls the routes, `CsvSoakLogger` writes the soak log, `MenuModel` and `SettingsWindowModel` drive
+configures and polls the routes and sequences every tap change on a per-route operation chain, `CsvSoakLogger` writes the soak log, `MenuModel` and `SettingsWindowModel` drive
 the menu and the settings window, `DisplayText` and `L10n` provide the en/de texts.
 
 **SixfoldApp** (`Sources/SixfoldApp/`): the `MenuBarExtra` app; builds the Kit objects and shows the route list
@@ -119,7 +133,16 @@ in the menu and the route and output editors in a separate settings window (not 
 5. Diagnostics: `sf_engine_get_route_stats` / `sf_engine_get_output_stats` polled every 1 s for every enabled
    route and its output; meters every 50 ms for the route or output selected in the visible settings window ->
    menu rows, settings window counters and meters, soak CSV in `~/Library/Logs/Sixfold/` (one row per route).
-6. Settings: `RoutesController` edits -> `SixfoldSettings` -> `UserDefaultsSettingsStore` (JSON under
+6. App routes: at launch `RoutesController.start()` runs the capture probe (private empty tap on the default
+   output, IOProc created, started and destroyed off the main actor; the prompt appears here on the first launch;
+   every route enable is blocked until it returns). Enable: engine `addRoute` with the tap aggregate UID
+   `sixfold.apptap:<bundle id>|<output UID>` and the planned input map (route waits in `WAITING_DEVICE`) -> on the
+   route's operation chain the tap manager builds tap and tap aggregate -> the engine's device-list listener starts
+   the route. App process list or tapped device layout changes -> tap event (debounced 200/500 ms) -> chain:
+   teardown -> `sf_engine_set_route_input_map` -> build, or the process list updated in place; app quit ->
+   teardown, "Waiting for <app>"; relaunch -> build. `pollStats` watches `input_signal_cycles` for the capture
+   hint and the paused-app status.
+7. Settings: `RoutesController` edits -> `SixfoldSettings` -> `UserDefaultsSettingsStore` (JSON under
    `settings.v3`); the device catalog's change stream refreshes the device list and the stored device names.
 
 ## Where is what in the code
@@ -143,6 +166,13 @@ in the menu and the route and output editors in a separate settings window (not 
 | Settings persistence | `Sources/SixfoldKit/SixfoldSettings.swift` |
 | Route enable/disable, setters, polling, feedback warning | `Sources/SixfoldKit/RoutesController.swift` |
 | Device list and change listeners | `Sources/SixfoldKit/AudioDeviceCatalog.swift` |
+| App audio processes and grouping by app | `Sources/SixfoldKit/AppProcessCatalog.swift` |
+| Process taps, tap aggregates, capture probe (HAL) | `Sources/SixfoldKit/ProcessTapSystem.swift` |
+| Tapped device rule, tap events, probe state | `Sources/SixfoldKit/ProcessTapManager.swift` |
+| App route input map from the channel layout | `Sources/SixfoldKit/AppInputMap.swift` |
+| App route sequencing, capture heuristic, app statuses | `Sources/SixfoldKit/RoutesController.swift` |
+| Installed app lookup for icons | `Sources/SixfoldKit/AppLocator.swift` |
+| IOProc client blocks (retired, never freed) | `Sources/SixfoldEngine/io_proc_slot.hpp`, `Sources/SixfoldEngine/coreaudio_backend.cpp` |
 | Soak log | `Sources/SixfoldKit/SoakLogger.swift` |
 | Menu and settings window logic, texts | `Sources/SixfoldKit/MenuModel.swift`, `Sources/SixfoldKit/SettingsWindowModel.swift`, `Sources/SixfoldKit/DisplayText.swift` |
 | Menu UI | `Sources/SixfoldApp/MenuContentView.swift` |

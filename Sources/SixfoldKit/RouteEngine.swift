@@ -19,6 +19,8 @@ public protocol RouteEngine: AnyObject {
     func setIntensity(_ intensity: Float, for route: RouteID) throws(EngineError)
     func setMode(_ mode: RouteMode, for route: RouteID) throws(EngineError)
     func setDetectHold(_ seconds: Float, for route: RouteID) throws(EngineError)
+    /// Blocks up to about 100 ms on a priming or running route (rebuild without counting a restart).
+    func setInputMap(_ map: InputChannelMap, for route: RouteID) throws(EngineError)
     func setBassManagement(outputUID: String, smallSpeakers: SpeakerMask, crossoverHz: Float, lfeGainDb: Float) throws(EngineError)
     func setTestTone(outputUID: String, _ channel: OutputChannel?) throws(EngineError)
     func routeStats(_ route: RouteID) throws(EngineError) -> RouteStats
@@ -64,6 +66,11 @@ public final class CoreRouteEngine: RouteEngine {
 
     public func setDetectHold(_ seconds: Float, for route: RouteID) throws(EngineError) {
         try EngineError.check(sf_engine_set_route_detect_hold(handle, route.rawValue, seconds))
+    }
+
+    public func setInputMap(_ map: InputChannelMap, for route: RouteID) throws(EngineError) {
+        var extras = InputRole.extras.map { map[$0] ?? SF_CHANNEL_NONE }
+        try EngineError.check(sf_engine_set_route_input_map(handle, route.rawValue, map.left, map.right, &extras))
     }
 
     public func setBassManagement(outputUID: String, smallSpeakers: SpeakerMask, crossoverHz: Float, lfeGainDb: Float) throws(EngineError) {

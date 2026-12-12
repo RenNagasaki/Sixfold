@@ -43,24 +43,6 @@ bool hasDuplicateMapEntry(const SfRouteConfig& config) {
     return false;
 }
 
-bool hasDuplicateInput(const SfRouteConfig& config) {
-    for (int i = 0; i < SF_INPUT_EXTRA_ROLES; ++i) {
-        const std::uint32_t channel = config.input_extra[i];
-        if (channel == SF_CHANNEL_NONE) {
-            continue;
-        }
-        if (channel == config.input_left || channel == config.input_right) {
-            return true;
-        }
-        for (int j = i + 1; j < SF_INPUT_EXTRA_ROLES; ++j) {
-            if (config.input_extra[j] == channel) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
 std::vector<std::uint32_t> wiredInputChannels(const SfRouteConfig& config) {
     std::vector<std::uint32_t> channels{config.input_left, config.input_right};
     for (std::uint32_t channel : config.input_extra) {
@@ -129,8 +111,26 @@ int32_t validateRouteConfig(const SfRouteConfig* config) {
     if (int32_t result = validateParameters(*config); result != SF_OK) {
         return result;
     }
-    if (hasDuplicateMapEntry(*config) || hasDuplicateInput(*config)) {
+    if (hasDuplicateMapEntry(*config)) {
         return SF_ERR_INVALID_ARGUMENT;
+    }
+    return validateInputRoles(config->input_left, config->input_right, config->input_extra);
+}
+
+int32_t validateInputRoles(std::uint32_t left, std::uint32_t right, const std::uint32_t* extra) {
+    for (int i = 0; i < SF_INPUT_EXTRA_ROLES; ++i) {
+        const std::uint32_t channel = extra[i];
+        if (channel == SF_CHANNEL_NONE) {
+            continue;
+        }
+        if (channel == left || channel == right) {
+            return SF_ERR_INVALID_ARGUMENT;
+        }
+        for (int j = i + 1; j < SF_INPUT_EXTRA_ROLES; ++j) {
+            if (extra[j] == channel) {
+                return SF_ERR_INVALID_ARGUMENT;
+            }
+        }
     }
     return SF_OK;
 }

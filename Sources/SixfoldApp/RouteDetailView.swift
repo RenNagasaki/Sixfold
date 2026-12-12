@@ -13,7 +13,18 @@ struct RouteDetailView: View {
                 header
             }
             Section(l10n(.settingsDevices)) {
-                devicePickers
+                if model.canEditRoute {
+                    SourceKindPicker(model: model, selection: Binding(
+                        get: { model.routeSourceKind },
+                        set: { model.setRouteSourceKind($0) }
+                    ))
+                }
+                if model.routeSourceKind == .app {
+                    appSource
+                } else {
+                    inputPicker
+                }
+                outputPicker
                 if let warning = model.routeFeedbackWarning {
                     HintText(text: warning)
                 }
@@ -29,9 +40,11 @@ struct RouteDetailView: View {
                         .accessibilityLabel(l10n(.settingsRouteOutputEdit))
                 }
             }
-            Section(l10n(.inputChannels)) {
-                InputMapEditor(model: model)
-                    .disabled(!model.canEditRoute)
+            if model.showsInputMapEditor {
+                Section(l10n(.inputChannels)) {
+                    InputMapEditor(model: model)
+                        .disabled(!model.canEditRoute)
+                }
             }
             Section(l10n(.mode)) {
                 ModeEditor(model: model)
@@ -77,26 +90,78 @@ struct RouteDetailView: View {
             if let message = model.routeMessageText {
                 HintText(text: message)
             }
+            if model.routeOpensPrivacySettings {
+                PrivacySettingsButton(label: model.openPrivacySettingsLabel, url: model.privacySettingsURL)
+            }
         }
     }
 
-    private var devicePickers: some View {
-        Group {
-            Picker(l10n(.inputDevice), selection: Binding(
-                get: { key.inputUID },
-                set: { model.setRouteInput(uid: $0) }
-            )) {
-                DeviceOptionsContent(options: model.inputOptions)
+    @ViewBuilder
+    private var appSource: some View {
+        if model.canEditRoute, model.canChooseAppSource {
+            AppPickerList(
+                model: model,
+                options: model.routeAppOptions,
+                selection: Binding(
+                    get: { key.appBundleID },
+                    set: { if let bundleID = $0 { model.setRouteApp(bundleID: bundleID) } }
+                ),
+                choose: { model.setRouteApp(url: $0) }
+            )
+            if let refusal = model.routeAppRefusal {
+                HintText(text: refusal)
             }
-            .accessibilityLabel(l10n(.inputDevice))
-            Picker(l10n(.outputDevice), selection: Binding(
-                get: { key.outputUID },
-                set: { model.setRouteOutput(uid: $0) }
-            )) {
-                DeviceOptionsContent(options: model.outputOptions)
-            }
-            .accessibilityLabel(l10n(.outputDevice))
         }
+        if model.isAppRoute {
+            appRouteDetails
+        }
+    }
+
+    @ViewBuilder
+    private var appRouteDetails: some View {
+        LabeledContent(l10n(.settingsApp)) {
+            HStack(spacing: 6) {
+                AppIcon(bundleURL: model.routeAppBundleURL, accessibilityLabel: model.routeAppIconAccessibilityLabel ?? "")
+                Text(model.routeAppName ?? "")
+            }
+        }
+        AppOutputPicker(model: model, selection: Binding(
+            get: { model.routeAppOutput },
+            set: { model.setRouteAppOutput($0) }
+        ))
+        if let summary = model.tappedDeviceSummary {
+            Text(summary)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .accessibilityAddTraits(.updatesFrequently)
+        }
+        if let warning = model.routeDoublePlaybackWarning {
+            HintText(text: warning)
+        }
+        if let note = model.routeMutedByOtherNote {
+            HintText(text: note, color: .secondary)
+        }
+    }
+
+    private var inputPicker: some View {
+        Picker(l10n(.inputDevice), selection: Binding(
+            get: { key.isApp ? nil : key.inputUID },
+            set: { if let uid = $0 { model.setRouteInput(uid: uid) } }
+        )) {
+            OptionalDeviceOptionsContent(l10n: l10n, options: model.inputOptions, includesNone: key.isApp)
+        }
+        .accessibilityLabel(l10n(.inputDevice))
+        .disabled(!model.canEditRoute)
+    }
+
+    private var outputPicker: some View {
+        Picker(l10n(.outputDevice), selection: Binding(
+            get: { key.outputUID },
+            set: { model.setRouteOutput(uid: $0) }
+        )) {
+            DeviceOptionsContent(options: model.outputOptions)
+        }
+        .accessibilityLabel(l10n(.outputDevice))
         .disabled(!model.canEditRoute)
     }
 }

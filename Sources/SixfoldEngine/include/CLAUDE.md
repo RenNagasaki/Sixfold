@@ -8,7 +8,8 @@ Area file: [../CLAUDE.md](../CLAUDE.md). Root: [CLAUDE.md](../../../CLAUDE.md).
   Append-only: `SfRouteConfig`/`SfStats`/`SfMeters` fields are only ever appended (Swift imports the plain C
   structs, no C++ interop). Engine side: `c_api.cpp` -> `Engine` (`engine.cpp`) -> `validation.cpp`.
 - Calls: `sf_engine_create` (no routes), `sf_engine_add_route(config, input_uid, output_uid, &id)`,
-  `sf_engine_remove_route(id)`, per route `set_route_intensity`/`set_route_mode`/`set_route_detect_hold`, per output
+  `sf_engine_remove_route(id)`, per route `set_route_intensity`/`set_route_mode`/`set_route_detect_hold`/
+  `set_route_input_map` (M3.5), per output
   UID `set_output_bass_management`/`set_output_test_tone` (-1 off, 0..5), reads `get_route_stats`,
   `get_route_meters`, `get_output_stats`, `get_output_meters`, `sf_engine_destroy`. A route is keyed by (input UID,
   output UID); `SfRouteId` (0 = no route) is the handle of one add, new on every add.
@@ -49,7 +50,15 @@ Area file: [../CLAUDE.md](../CLAUDE.md). Root: [CLAUDE.md](../../../CLAUDE.md).
 - Setters validate the range first (`SF_ERR_INVALID_ARGUMENT`), then the id or UID (`SF_ERR_ROUTE_NOT_FOUND`). They
   apply live (smoothed; mode with the route's 100 ms crossfade; hold applies to the frames already counted) and are
   stored, so every restart re-applies them; in `WAITING_*` they take effect at the restart. No setter and no format
-  or fold change ever stops or starts a device.
+  or fold change ever stops or starts a device, except `set_route_input_map` on a priming or running route.
+- `set_route_input_map(id, left, right, extra[6])` (M3.5, for app routes whose tap changes): extra NULL = all
+  `SF_CHANNEL_NONE`. Order: extras equal to L, R or each other -> `SF_ERR_INVALID_ARGUMENT` (`validateInputRoles`,
+  shared with `validateRouteConfig`), then unknown id -> `SF_ERR_ROUTE_NOT_FOUND`; roles equal to the stored ones ->
+  `SF_OK`, no effect. The roles go into the route's config (wired mask recomputed), so every later start uses them.
+  `WAITING_*`: only stored. `PRIMING`/`RUNNING`: rebuild = fade out and unlink like an interruption (silence wait up
+  to 100 ms, input IOProc destroyed), then one start attempt at once with all start checks (role beyond the device
+  -> `WAITING_FORMAT`, device absent -> `WAITING_DEVICE`, both retried). The rebuild changes neither `restarts` nor
+  `last_interruption`, also when the route waits and starts later.
 - Test tone: per output, sounds whenever the bus IOProc runs (also while its routes prime or wait), survives route
   add/remove and bus restarts, reset to off when the bus ends (last route removed; a sounding tone fades out).
 
@@ -64,7 +73,8 @@ Area file: [../CLAUDE.md](../CLAUDE.md). Root: [CLAUDE.md](../../../CLAUDE.md).
   the last run stay (`SF_FORMAT_NONE` before the first run); counters are cumulative over the route id. Appended in
   M3: `restarts` (successful starts after an interruption), `last_interruption` (`SF_ROUTE_STOPPED_DEVICE_LOST` /
   `SF_ROUTE_STOPPED_FORMAT_CHANGED`, 0 = none), `last_error` (`SF_ERR_*` of the last failed start attempt, `SF_OK`
-  after a successful one).
+  after a successful one). Appended in M3.5: `input_signal_cycles` (input cycles in which any sample of a wired
+  role is not exactly 0.0f; the Kit's audio capture heuristic).
 - `SfMeters` per route: input L/R plus `input_extra_*` (roles 2..7, 0 when unwired), output = the route's pre-sum
   output. `SfOutputStats` per output: routes, running, rate, buffer frames, limiter `lookahead_ms`,
   `limiter_engagements`, `limiter_max_reduction_db` (both since the bus IOProc last started), output callbacks,

@@ -1,3 +1,4 @@
+import CoreAudio
 import Foundation
 import SixfoldKit
 
@@ -55,6 +56,8 @@ final class FakeCatalog: AudioDeviceCatalog {
 
 /// Implements the route contract of `sixfold_engine.h` (validation, duplicate key, 8 per output, map conflict,
 /// unknown ids and outputs) without devices; new routes report PRIMING until a test sets their stats.
+/// With a `CallLog` it appends `addRoute input=<uid> output=<uid>`, `removeRoute id=<id>` and
+/// `setInputMap id=<id> map=[0, 1, -, ...]` (unwired roles as `-`).
 @MainActor
 final class FakeEngine: RouteEngine {
     struct Added: Equatable {
@@ -77,6 +80,8 @@ final class FakeEngine: RouteEngine {
     private(set) var outputStatsReads: [String] = []
     private(set) var bass: [String: Bass] = [:]
     private(set) var testTones: [String: OutputChannel] = [:]
+    private(set) var inputMapCalls: [String] = []
+    let log: CallLog?
     var addError: EngineError?
     var stats: [RouteID: RouteStats] = [:]
     var outputStatsByUID: [String: OutputStats] = [:]
@@ -84,7 +89,16 @@ final class FakeEngine: RouteEngine {
     var outputMetersByUID: [String: OutputMeters] = [:]
     private var nextID: UInt32 = 1
 
+    init(log: CallLog? = nil) {
+        self.log = log
+    }
+
+    static func describe(_ map: InputChannelMap) -> String {
+        "[" + map.channels.map { $0.map(String.init) ?? "-" }.joined(separator: ", ") + "]"
+    }
+
     func addRoute(_ config: RouteConfig, inputUID: String, outputUID: String) throws(EngineError) -> RouteID {
+        log?.append("addRoute input=\(inputUID) output=\(outputUID)")
         let added = Added(config: config, inputUID: inputUID, outputUID: outputUID)
         addCalls.append(added)
         guard !inputUID.isEmpty, !outputUID.isEmpty, (0...1).contains(config.intensity),
@@ -107,6 +121,7 @@ final class FakeEngine: RouteEngine {
     }
 
     func removeRoute(_ route: RouteID) throws(EngineError) {
+        log?.append("removeRoute id=\(route)")
         removeCalls.append(route)
         guard let removed = routes.removeValue(forKey: route) else { throw .routeNotFound }
         if !routes.values.contains(where: { $0.outputUID == removed.outputUID }) {
@@ -130,6 +145,14 @@ final class FakeEngine: RouteEngine {
         setterCalls.append("hold \(route) \(seconds)")
         guard routes[route] != nil else { throw .routeNotFound }
         guard (5...60).contains(seconds) else { throw .invalidArgument }
+    }
+
+    func setInputMap(_ map: InputChannelMap, for route: RouteID) throws(EngineError) {
+        let call = "setInputMap id=\(route) map=\(Self.describe(map))"
+        log?.append(call)
+        inputMapCalls.append(call)
+        guard routes[route] != nil else { throw .routeNotFound }
+        routes[route]?.config.inputMap = map
     }
 
     func setBassManagement(outputUID: String, smallSpeakers: SpeakerMask, crossoverHz: Float, lfeGainDb: Float) throws(EngineError) {
@@ -172,8 +195,10 @@ final class FakeEngine: RouteEngine {
         return outputMetersByUID[outputUID] ?? OutputMeters()
     }
 
+    /// App routes are found by their tap aggregate UID.
     func id(of key: RouteKey) -> RouteID? {
-        routes.first { $0.value.inputUID == key.inputUID && $0.value.outputUID == key.outputUID }?.key
+        let inputUID = key.appBundleID.map { TapAggregateUID.route(bundleID: $0, outputUID: key.outputUID) } ?? key.inputUID
+        return routes.first { $0.value.inputUID == inputUID && $0.value.outputUID == key.outputUID }?.key
     }
 
     func setState(_ state: RouteState, for key: RouteKey, change: (inout RouteStats) -> Void = { _ in }) {
@@ -265,21 +290,144 @@ final class TestEnvironment {
     }
 }
 
+/// Forwards to a real manager and appends `manager.<call> <key>` to the `CallLog`, so tests see the controller's
+/// manager calls (register, unregister, build with its mute, teardown, setMute, updateProcesses) in order.
+@MainActor
+final class LoggingTapManager: ProcessTapManager {
+    let inner: ProcessTapManager
+    let log: CallLog
+
+    init(_ inner: ProcessTapManager, log: CallLog) {
+        self.inner = inner
+        self.log = log
+    }
+
+    var captureProbe: CaptureProbeState { inner.captureProbe }
+    var events: AsyncStream<TapEvent> { inner.events }
+
+    func register(key: RouteKey, bundleID: String, mute: AppOutputBehavior) {
+        log.append("manager.register \(key) mute=\(mute.rawValue)")
+        inner.register(key: key, bundleID: bundleID, mute: mute)
+    }
+
+    func unregister(key: RouteKey) {
+        log.append("manager.unregister \(key)")
+        inner.unregister(key: key)
+    }
+
+    func build(key: RouteKey, mute: AppOutputBehavior?) async throws(TapError) {
+        log.append("manager.build \(key) mute=\(mute?.rawValue ?? "registered")")
+        try await inner.build(key: key, mute: mute)
+    }
+
+    func teardown(_ key: RouteKey) async {
+        log.append("manager.teardown \(key)")
+        await inner.teardown(key)
+    }
+
+    func updateProcesses(_ key: RouteKey) async throws(TapError) {
+        log.append("manager.updateProcesses \(key)")
+        try await inner.updateProcesses(key)
+    }
+
+    func setMute(_ mute: AppOutputBehavior, for key: RouteKey) async throws(TapError) {
+        log.append("manager.setMute \(key) mute=\(mute.rawValue)")
+        try await inner.setMute(mute, for: key)
+    }
+
+    func startCaptureProbe() -> Task<Void, Never>? { inner.startCaptureProbe() }
+    func tapAggregateUID(for key: RouteKey) -> String? { inner.tapAggregateUID(for: key) }
+    func state(for key: RouteKey) -> TapState? { inner.state(for: key) }
+    func plannedInputMap(for key: RouteKey) -> InputChannelMap? { inner.plannedInputMap(for: key) }
+    func refresh() async { await inner.refresh() }
+    func stopObserving() { inner.stopObserving() }
+}
+
+enum AppFixtures {
+    static let stereoLabels: [AudioChannelLabel] = [kAudioChannelLabel_Left, kAudioChannelLabel_Right]
+    static let surroundLabels: [AudioChannelLabel] = [
+        kAudioChannelLabel_Left, kAudioChannelLabel_Right, kAudioChannelLabel_Center,
+        kAudioChannelLabel_LFEScreen, kAudioChannelLabel_LeftSurround, kAudioChannelLabel_RightSurround,
+    ]
+    /// Output streams the tap system reads: built-in stereo, the USB interface as labelled 5.1, HDMI unlabelled.
+    static let tapDevices: [String: FakeProcessTapSystem.Device] = [
+        "builtin": .init(channels: 2, layout: stereoLabels),
+        "usb": .init(channels: 6, layout: surroundLabels),
+        "hdmi": .init(channels: 8, layout: []),
+    ]
+
+    static let spotifyID = "com.spotify.client"
+    static let safariID = "com.apple.Safari"
+    static let spotifyToUsb = RouteKey.app(bundleID: spotifyID, outputUID: "usb")
+    static let spotifyToHdmi = RouteKey.app(bundleID: spotifyID, outputUID: "hdmi")
+    static let safariToHdmi = RouteKey.app(bundleID: safariID, outputUID: "hdmi")
+    static let spotifyAggregate = "sixfold.apptap:com.spotify.client|usb"
+    static let safariAggregate = "sixfold.apptap:com.apple.Safari|hdmi"
+    static let stereoMap = InputChannelMap(left: 0, right: 1)
+    static let surroundMap = InputChannelMap.contiguous(from: 0, channelCount: 6)
+
+    static func spotify(processes: [AudioObjectID] = [21, 22], playingOn devices: [String] = ["builtin"]) -> AudioApp {
+        AudioApp(
+            bundleID: spotifyID,
+            name: "Spotify",
+            bundleURL: URL(fileURLWithPath: "/Applications/Spotify.app"),
+            processObjectIDs: processes,
+            isRunningOutput: !devices.isEmpty,
+            outputDeviceUIDs: devices
+        )
+    }
+
+    static func safari(processes: [AudioObjectID] = [31, 32], playingOn devices: [String] = ["hdmi"]) -> AudioApp {
+        AudioApp(
+            bundleID: safariID,
+            name: "Safari",
+            bundleURL: URL(fileURLWithPath: "/Applications/Safari.app"),
+            processObjectIDs: processes,
+            isRunningOutput: !devices.isEmpty,
+            outputDeviceUIDs: devices
+        )
+    }
+}
+
+@MainActor
+final class FakeAppLocator: AppLocator {
+    var urls: [String: URL] = [:]
+
+    func applicationURL(bundleID: String) -> URL? {
+        urls[bundleID]
+    }
+}
+
 @MainActor
 final class Harness {
     let environment = TestEnvironment()
+    let log = CallLog()
     let catalog = FakeCatalog(devices: Fixtures.all)
-    let engine = FakeEngine()
+    let engine: FakeEngine
+    let appCatalog: FakeAppProcessCatalog
+    let tapSystem: FakeProcessTapSystem
+    let tapScheduler = FakeOneShotScheduler()
+    let retryScheduler = FakeScheduler()
+    let appLocator = FakeAppLocator()
     let permission = FakePermission(.granted)
     let meterScheduler = FakeScheduler()
     let statsScheduler = FakeScheduler()
     let clock = FakeClock(Fixtures.utc("2026-12-09T10:00:00Z"))
     let activity = FakeActivity()
     let soakLogger: CsvSoakLogger
+    let tapManager: LoggingTapManager
+    var appRoutesSupported = true
     private(set) lazy var controller = makeController()
 
-    init() {
+    init(apps: [AudioApp] = []) {
         soakLogger = CsvSoakLogger(directory: environment.directory, clock: clock)
+        engine = FakeEngine(log: log)
+        appCatalog = FakeAppProcessCatalog(apps: apps)
+        tapSystem = FakeProcessTapSystem(log: log, devices: AppFixtures.tapDevices, defaultOutput: "builtin")
+        tapManager = LoggingTapManager(
+            CoreProcessTapManager(catalog: appCatalog, tapSystem: tapSystem, scheduler: tapScheduler, clock: clock),
+            log: log
+        )
     }
 
     /// A new controller over the same defaults, as after an app restart.
@@ -293,7 +441,11 @@ final class Harness {
             statsScheduler: statsScheduler,
             meterScheduler: meterScheduler,
             clock: clock,
-            activity: activity
+            activity: activity,
+            appCatalog: appCatalog,
+            tapManager: tapManager,
+            retryScheduler: retryScheduler,
+            appRoutesSupported: appRoutesSupported
         )
     }
 
@@ -302,7 +454,7 @@ final class Harness {
     }
 
     func makeWindow(l10n: L10n = Fixtures.english) -> SettingsWindowModel {
-        SettingsWindowModel(controller: controller, l10n: l10n)
+        SettingsWindowModel(controller: controller, l10n: l10n, appLocator: appLocator, ownBundleID: "dev.sixfold.Sixfold")
     }
 
     func addRoutes(_ keys: RouteKey...) {

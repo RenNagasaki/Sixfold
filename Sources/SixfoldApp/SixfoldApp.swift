@@ -47,6 +47,7 @@ final class AppComposition {
     init() {
         let clock = SystemClock()
         let l10n = L10n()
+        let (appCatalog, tapSystem) = Self.appCaptureServices()
         let controller = RoutesController(
             engine: CoreRouteEngine(),
             catalog: CoreAudioDeviceCatalog(),
@@ -56,11 +57,27 @@ final class AppComposition {
             statsScheduler: TimerScheduler(),
             meterScheduler: TimerScheduler(),
             clock: clock,
-            activity: ProcessActivityGuard()
+            activity: ProcessActivityGuard(),
+            appCatalog: appCatalog,
+            tapManager: CoreProcessTapManager(
+                catalog: appCatalog,
+                tapSystem: tapSystem,
+                scheduler: DispatchOneShotScheduler(),
+                clock: clock
+            ),
+            retryScheduler: TimerScheduler()
         )
         menu = MenuModel(controller: controller, l10n: l10n)
         settings = SettingsWindowModel(controller: controller, l10n: l10n)
+        controller.start()
         Task { await controller.observeCatalogChanges() }
+    }
+
+    private static func appCaptureServices() -> (AppProcessCatalog, ProcessTapSystem) {
+        if #available(macOS 14.4, *) {
+            return (CoreAudioAppProcessCatalog(), CoreAudioProcessTapSystem())
+        }
+        return (UnavailableAppProcessCatalog(), UnavailableProcessTapSystem())
     }
 
     func settingsWindow() -> some Scene {
