@@ -928,7 +928,7 @@ public final class RoutesController {
 
     /// A failed re-run of the capture probe shows as the permission wait, an app that quit as waiting for it.
     private func buildFailed(_ key: RouteKey, _ error: TapError) {
-        guard tapManager.captureProbe == .done else { return }
+        guard tapManager.captureProbe == .done, error != .serviceRestarted else { return }
         if error == .processGone {
             clearTapFailure(key)
             processGoneRoutes.insert(key)

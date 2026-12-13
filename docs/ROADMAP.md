@@ -58,5 +58,7 @@ portal derives progress and status from the checkboxes.
 
 ## Backlog
 
+- Device routes after a coreaudiod restart: verify and test that the engine recovers
+- App routes after a coreaudiod restart: confirm on hardware that playback recovers without relaunch (restart detection verified, playback not)
 - Own virtual audio driver (replaces Loopback as input)
 - Loudness-compensated centre extraction with a true-peak limiter (centre currently peak-safe, about 3-6 dB quieter)

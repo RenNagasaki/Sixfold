@@ -220,6 +220,8 @@ private func waitUntil(_ condition: @MainActor () async -> Bool) async -> Bool {
             deviceUID: "usb", channels: 6, inputMap: TapFixtures.surroundMap, processObjectIDs: [11, 12], builtAt: TapFixtures.builtAt
         )))
         #expect(await harness.system.aggregates[TapFixtures.safariAggregate] == TapAggregate(id: 2000, uid: TapFixtures.safariAggregate))
+        #expect(harness.log.entries(withPrefix: "destroyTapAggregate").isEmpty)
+        #expect(await harness.system.destroyedAggregateIDs.isEmpty)
     }
 
     @Test func aFailedAggregateDestroysTheNewTap() async {
@@ -508,4 +510,132 @@ private func waitUntil(_ condition: @MainActor () async -> Bool) async -> Bool {
         #expect(harness.manager.plannedInputMap(for: TapFixtures.safariKey) == nil)
         #expect(harness.manager.tapAggregateUID(for: TapFixtures.safariKey) == nil)
     }
+
+    // MARK: Orphaned aggregates and coreaudiod restarts
+
+    @Test func anOrphanHoldingTheAggregateUIDIsDestroyedByItsIDBeforeTheCreate() async throws {
+        let harness = TapHarness()
+        await harness.registerSafari()
+        let orphan = await harness.system.leaveOrphanAggregate(uid: TapFixtures.safariAggregate)
+
+        try await harness.manager.build(key: TapFixtures.safariKey)
+
+        #expect(orphan.id == 2000)
+        #expect(await harness.system.destroyedAggregateIDs == [2000])
+        #expect(harness.log.entries.filter { $0.hasPrefix("create") || $0.hasPrefix("destroy") } == [
+            "createTap processes=[11, 12] device=usb stream=0 mute=muteWhileRouted",
+            "destroyTapAggregate uid=\(TapFixtures.safariAggregate)",
+            "createTapAggregate uid=\(TapFixtures.safariAggregate) name=Sixfold tap Safari tap=1000",
+        ])
+        #expect(await harness.system.aggregates[TapFixtures.safariAggregate] == TapAggregate(id: 2001, uid: TapFixtures.safariAggregate))
+        #expect(isTapping(harness.manager.state(for: TapFixtures.safariKey)))
+    }
+
+    @Test func aSecondBuildWhileTheFirstRunsFailsAndDestroysNothing() async throws {
+        let harness = TapHarness()
+        await harness.registerSafari()
+        await harness.system.hold(.createTap)
+        let first = Task { @MainActor in
+            try await harness.manager.build(key: TapFixtures.safariKey)
+        }
+        #expect(await waitUntil { await harness.system.pendingCount(.createTap) == 1 })
+
+        await #expect(throws: TapError.failed(OSStatus(kAudioHardwareIllegalOperationError))) {
+            try await harness.manager.build(key: TapFixtures.safariKey)
+        }
+        await harness.system.release(.createTap)
+        try await first.value
+
+        #expect(await harness.system.destroyedAggregateIDs.isEmpty)
+        #expect(await harness.system.aggregates == [TapFixtures.safariAggregate: TapAggregate(id: 2000, uid: TapFixtures.safariAggregate)])
+        #expect(await harness.system.taps.count == 1)
+    }
+
+    @Test func aBuildOfAKeyThatHasATapFailsAndDestroysNothing() async throws {
+        let harness = TapHarness()
+        await harness.registerSafari()
+        try await harness.manager.build(key: TapFixtures.safariKey)
+
+        await #expect(throws: TapError.failed(OSStatus(kAudioHardwareIllegalOperationError))) {
+            try await harness.manager.build(key: TapFixtures.safariKey)
+        }
+
+        #expect(await harness.system.destroyedAggregateIDs.isEmpty)
+        #expect(await harness.system.aggregates[TapFixtures.safariAggregate]?.id == 2000)
+    }
+
+    @Test func aServiceRestartDropsTheTapWithoutHALCallsAndAsksForARebuild() async throws {
+        let harness = TapHarness()
+        await harness.registerSafari()
+        try await harness.manager.build(key: TapFixtures.safariKey)
+        #expect(await waitUntil { await harness.system.restartSubscribers == 1 })
+        let destroysBefore = harness.log.entries(withPrefix: "destroy")
+
+        await harness.system.emitServiceRestart()
+        #expect(await waitUntil { harness.log.entries(withPrefix: "deviceChanges device=usb").count == 2 })
+
+        #expect(harness.manager.state(for: TapFixtures.safariKey) == .notBuilt)
+        #expect(harness.log.entries(withPrefix: "destroy") == destroysBefore)
+        try await harness.manager.build(key: TapFixtures.safariKey)
+        #expect(await harness.system.destroyedAggregateIDs.isEmpty)
+        #expect(await harness.system.aggregates[TapFixtures.safariAggregate]?.id == 2001)
+        #expect(await harness.stopAndCollectEvents() == [.needsRebuild(TapFixtures.safariKey)])
+    }
+
+    @Test func aServiceRestartWithALateCreateLeavesAnOrphanTheNextBuildRemoves() async throws {
+        let harness = TapHarness()
+        await harness.registerSafari()
+        try await harness.manager.build(key: TapFixtures.safariKey)
+        #expect(await waitUntil { await harness.system.restartSubscribers == 1 })
+
+        await harness.system.emitServiceRestart(keepingAggregates: [TapFixtures.safariAggregate])
+        #expect(await waitUntil { harness.manager.state(for: TapFixtures.safariKey) == .notBuilt })
+        try await harness.manager.build(key: TapFixtures.safariKey)
+
+        #expect(await harness.system.destroyedAggregateIDs == [2000])
+        #expect(await harness.system.aggregates[TapFixtures.safariAggregate]?.id == 2001)
+    }
+
+    @Test func aBuildOvertakenByAServiceRestartRecordsNothing() async throws {
+        let harness = TapHarness()
+        await harness.registerSafari()
+        #expect(await waitUntil { await harness.system.restartSubscribers == 1 })
+        await harness.system.hold(.createTapAggregate)
+        let build = Task { @MainActor in
+            try await harness.manager.build(key: TapFixtures.safariKey)
+        }
+        #expect(await waitUntil { await harness.system.pendingCount(.createTapAggregate) == 1 })
+
+        await harness.system.emitServiceRestart()
+        #expect(await waitUntil { harness.log.entries(withPrefix: "deviceChanges device=usb").count == 2 })
+        await harness.system.release(.createTapAggregate)
+
+        await #expect(throws: TapError.serviceRestarted) {
+            try await build.value
+        }
+        #expect(harness.manager.state(for: TapFixtures.safariKey) == .notBuilt)
+        #expect(harness.log.entries(withPrefix: "destroy").isEmpty)
+    }
+
+    @Test func aServiceRestartAfterStopObservingChangesNothing() async throws {
+        let harness = TapHarness()
+        await harness.registerSafari()
+        try await harness.manager.build(key: TapFixtures.safariKey)
+        #expect(await waitUntil { await harness.system.restartSubscribers == 1 })
+
+        let events = await harness.stopAndCollectEvents()
+        await harness.system.emitServiceRestart()
+        for _ in 0..<1_000 {
+            await Task.yield()
+        }
+
+        #expect(events.isEmpty)
+        #expect(isTapping(harness.manager.state(for: TapFixtures.safariKey)))
+        #expect(harness.log.entries(withPrefix: "deviceChanges").count == 1)
+    }
+}
+
+private func isTapping(_ state: TapState?) -> Bool {
+    if case .tapping = state { return true }
+    return false
 }

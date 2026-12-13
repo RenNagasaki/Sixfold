@@ -185,6 +185,8 @@ public final class CoreProcessTapManager: ProcessTapManager {
     private let clock: WallClock
     private var registrations: [RouteKey: Registration] = [:]
     private var taps: [RouteKey: BuiltTap] = [:]
+    private var building: Set<RouteKey> = []
+    private var serviceGeneration = 0
     private var rebuildTimers: [RouteKey: any OneShotTimer] = [:]
     private var processTimers: [RouteKey: any OneShotTimer] = [:]
     private var continuations: [UUID: AsyncStream<TapEvent>.Continuation] = [:]
@@ -194,6 +196,7 @@ public final class CoreProcessTapManager: ProcessTapManager {
     private var stopped = false
     // Cancelled in deinit; written only on the main actor.
     nonisolated(unsafe) private var catalogTask: Task<Void, Never>?
+    nonisolated(unsafe) private var restartTask: Task<Void, Never>?
     nonisolated(unsafe) private var deviceTasks: [String: Task<Void, Never>] = [:]
 
     public init(catalog: AppProcessCatalog, tapSystem: ProcessTapSystem, scheduler: OneShotScheduler, clock: WallClock) {
@@ -208,10 +211,18 @@ public final class CoreProcessTapManager: ProcessTapManager {
                 await self.refresh()
             }
         }
+        restartTask = Task { [weak self, tapSystem] in
+            let restarts = await tapSystem.serviceRestarts()
+            for await _ in restarts {
+                guard let self else { return }
+                await self.serviceRestarted()
+            }
+        }
     }
 
     deinit {
         catalogTask?.cancel()
+        restartTask?.cancel()
         for task in deviceTasks.values {
             task.cancel()
         }
@@ -279,31 +290,42 @@ public final class CoreProcessTapManager: ProcessTapManager {
     // MARK: Tap operations
 
     public func build(key: RouteKey, mute: AppOutputBehavior?) async throws(TapError) {
-        guard registrations[key] != nil, taps[key] == nil else {
+        guard registrations[key] != nil, taps[key] == nil, !building.contains(key) else {
             throw .failed(OSStatus(kAudioHardwareIllegalOperationError))
         }
+        building.insert(key)
+        defer { building.remove(key) }
+        let generation = serviceGeneration
         try await ensureCaptureProbe()
         await refresh()
+        guard serviceGeneration == generation else { throw .serviceRestarted }
         guard let registration = registrations[key], registration.appPresent == true,
               let app = catalog.apps.first(where: { $0.bundleID == registration.bundleID && !$0.processObjectIDs.isEmpty })
         else { throw .processGone }
         guard let plan = registration.plan else { throw .failed(OSStatus(kAudioHardwareBadDeviceError)) }
-        guard taps[key] == nil else { throw .failed(OSStatus(kAudioHardwareIllegalOperationError)) }
 
         let effectiveMute = mute ?? registration.mute
         let processes = app.processObjectIDs
         let tap = try await tapSystem.createTap(processes: processes, deviceUID: plan.deviceUID, stream: 0, mute: effectiveMute)
+        guard serviceGeneration == generation else { throw .serviceRestarted }
+        // The UID is a function of the key, so an aggregate holding it that no recorded tap owns is an orphan.
+        let uid = TapAggregateUID.route(bundleID: registration.bundleID, outputUID: key.outputUID)
+        if let orphan = await tapSystem.existingAggregate(uid: uid), !taps.values.contains(where: { $0.aggregate.id == orphan.id }) {
+            guard serviceGeneration == generation else { throw .serviceRestarted }
+            TapLog.taps.notice("removing orphaned aggregate uid=\(uid, privacy: .public) id=\(orphan.id, privacy: .public)")
+            await tapSystem.destroyTapAggregate(orphan)
+        }
+        guard serviceGeneration == generation else { throw .serviceRestarted }
         let aggregate: TapAggregate
         do throws(TapError) {
-            aggregate = try await tapSystem.createTapAggregate(
-                uid: TapAggregateUID.route(bundleID: registration.bundleID, outputUID: key.outputUID),
-                name: "Sixfold tap \(app.name)",
-                tap: tap
-            )
+            aggregate = try await tapSystem.createTapAggregate(uid: uid, name: "Sixfold tap \(app.name)", tap: tap)
         } catch {
-            await tapSystem.destroyTap(tap)
+            if serviceGeneration == generation {
+                await tapSystem.destroyTap(tap)
+            }
             throw error
         }
+        guard serviceGeneration == generation else { throw .serviceRestarted }
         taps[key] = BuiltTap(tap: tap, aggregate: aggregate, plan: plan, processes: processes, mute: effectiveMute, builtAt: clock.now)
     }
 
@@ -402,6 +424,8 @@ public final class CoreProcessTapManager: ProcessTapManager {
         stopped = true
         catalogTask?.cancel()
         catalogTask = nil
+        restartTask?.cancel()
+        restartTask = nil
         for task in deviceTasks.values {
             task.cancel()
         }
@@ -515,6 +539,25 @@ public final class CoreProcessTapManager: ProcessTapManager {
                 }
             }
         }
+    }
+
+    /// Every recorded tap and device listener died with the server: drop them without HAL calls and ask for rebuilds.
+    private func serviceRestarted() async {
+        guard !stopped else { return }
+        serviceGeneration += 1
+        let dropped = taps.keys.sorted { $0.description < $1.description }
+        taps = [:]
+        for key in dropped {
+            cancelTimers(key)
+            if registrations[key] != nil {
+                emit(.needsRebuild(key))
+            }
+        }
+        for task in deviceTasks.values {
+            task.cancel()
+        }
+        deviceTasks = [:]
+        await refresh()
     }
 
     private func cancelTimers(_ key: RouteKey) {

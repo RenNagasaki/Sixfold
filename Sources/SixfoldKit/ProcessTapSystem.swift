@@ -1,6 +1,7 @@
 import AudioToolbox
 import CoreAudio
 import Foundation
+import os
 
 /// What an app route does to the app's own output while its tap runs.
 public enum AppOutputBehavior: String, CaseIterable, Codable, Sendable {
@@ -13,6 +14,8 @@ public enum TapError: Error, Equatable, Sendable {
     case processGone
     /// Process taps need macOS 14.4.
     case unavailable
+    /// coreaudiod restarted while the build ran; its objects are gone and the retry builds again.
+    case serviceRestarted
     case failed(OSStatus)
 }
 
@@ -47,6 +50,10 @@ public protocol ProcessTapSystem: Sendable {
     /// A private aggregate around the tap only (no sub-device, drift compensation on).
     func createTapAggregate(uid: String, name: String, tap: ProcessTap) async throws(TapError) -> TapAggregate
     func destroyTapAggregate(_ aggregate: TapAggregate) async
+    /// The aggregate that holds `uid`, e.g. one whose timed-out create the server completed later.
+    func existingAggregate(uid: String) async -> TapAggregate?
+    /// Fires when coreaudiod restarted: every tap and aggregate object is gone.
+    func serviceRestarts() async -> AsyncStream<Void>
     /// Runs an IOProc on a probe tap aggregate on the default output (no default output -> `.failed`) and returns
     /// how long `AudioDeviceCreateIOProcID` blocked: the capture prompt blocks it until answered.
     func probeCapture() async throws(TapError) -> Duration
@@ -58,6 +65,11 @@ public protocol ProcessTapSystem: Sendable {
     /// Fires on nominal rate, stream format, stream configuration and preferred layout changes of one device.
     /// The stream finishes at once for an unknown device or a Sixfold tap aggregate.
     func deviceChanges(uid: String) async -> AsyncStream<Void>
+}
+
+/// Failed tap HAL calls, removed orphan aggregates and coreaudiod restarts; values are bundle ids, UIDs and statuses.
+enum TapLog {
+    static let taps = Logger(subsystem: "dev.sixfold.kit", category: "taps")
 }
 
 public enum TapAggregateUID {
@@ -84,6 +96,12 @@ public struct UnavailableProcessTapSystem: ProcessTapSystem {
     }
 
     public func destroyTapAggregate(_ aggregate: TapAggregate) async {}
+
+    public func existingAggregate(uid: String) async -> TapAggregate? { nil }
+
+    public func serviceRestarts() async -> AsyncStream<Void> {
+        AsyncStream { $0.finish() }
+    }
 
     public func probeCapture() async throws(TapError) -> Duration {
         throw .unavailable
@@ -121,7 +139,7 @@ public actor CoreAudioProcessTapSystem: ProcessTapSystem {
         if status == OSStatus(kAudioHardwareBadObjectError) {
             throw .processGone
         }
-        guard status == noErr else { throw .failed(status) }
+        guard status == noErr else { throw Self.failure("AudioHardwareCreateProcessTap device=\(deviceUID)", status) }
         // Spike: after a main-queue listener on a tap aggregate the HAL returns noErr with id 0.
         guard id != kAudioObjectUnknown else { throw .failed(OSStatus(kAudioHardwareUnspecifiedError)) }
         return ProcessTap(id: id, uid: description.uuid.uuidString)
@@ -132,7 +150,7 @@ public actor CoreAudioProcessTapSystem: ProcessTapSystem {
         var current: Unmanaged<CATapDescription>?
         var size = UInt32(MemoryLayout<CATapDescription?>.size)
         let readStatus = AudioObjectGetPropertyData(tap.id, &address, 0, nil, &size, &current)
-        guard readStatus == noErr else { throw .failed(readStatus) }
+        guard readStatus == noErr else { throw Self.failure("read tap description tap=\(tap.id)", readStatus) }
         guard let current else { throw .failed(OSStatus(kAudioHardwareUnspecifiedError)) }
         let description = current.takeRetainedValue()
         description.processes = processes
@@ -141,11 +159,11 @@ public actor CoreAudioProcessTapSystem: ProcessTapSystem {
         let status = withExtendedLifetime(description) {
             AudioObjectSetPropertyData(tap.id, &address, 0, nil, UInt32(MemoryLayout<UnsafeMutableRawPointer>.size), &reference)
         }
-        guard status == noErr else { throw .failed(status) }
+        guard status == noErr else { throw Self.failure("write tap description tap=\(tap.id)", status) }
     }
 
     public func destroyTap(_ tap: ProcessTap) {
-        AudioHardwareDestroyProcessTap(tap.id)
+        Self.logFailure("AudioHardwareDestroyProcessTap tap=\(tap.id)", AudioHardwareDestroyProcessTap(tap.id))
     }
 
     public func createTapAggregate(uid: String, name: String, tap: ProcessTap) throws(TapError) -> TapAggregate {
@@ -153,13 +171,50 @@ public actor CoreAudioProcessTapSystem: ProcessTapSystem {
     }
 
     public func destroyTapAggregate(_ aggregate: TapAggregate) {
-        AudioHardwareDestroyAggregateDevice(aggregate.id)
+        Self.logFailure(
+            "AudioHardwareDestroyAggregateDevice uid=\(aggregate.uid) id=\(aggregate.id)",
+            AudioHardwareDestroyAggregateDevice(aggregate.id)
+        )
+    }
+
+    public func existingAggregate(uid: String) -> TapAggregate? {
+        let id = Self.deviceID(uid: uid)
+        return id == kAudioObjectUnknown ? nil : TapAggregate(id: id, uid: uid)
+    }
+
+    public nonisolated func serviceRestarts() async -> AsyncStream<Void> {
+        let queue = readQueue
+        return await onReadQueue {
+            let (stream, continuation) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
+            var address = Self.address(kAudioHardwarePropertyServiceRestarted)
+            let block: AudioObjectPropertyListenerBlock = { _, _ in
+                TapLog.taps.notice("coreaudiod restarted")
+                continuation.yield()
+            }
+            AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, queue, block)
+            let registration = ListenerRegistration(block: block)
+            continuation.onTermination = { _ in
+                queue.async {
+                    var address = Self.address(kAudioHardwarePropertyServiceRestarted)
+                    AudioObjectRemovePropertyListenerBlock(
+                        AudioObjectID(kAudioObjectSystemObject), &address, queue, registration.block
+                    )
+                }
+            }
+            return stream
+        }
     }
 
     public func probeCapture() throws(TapError) -> Duration {
-        guard let outputUID = Self.readDefaultOutputUID() else { throw .failed(OSStatus(kAudioHardwareBadDeviceError)) }
+        guard let outputUID = Self.readDefaultOutputUID() else {
+            throw Self.failure("probe default output read", OSStatus(kAudioHardwareBadDeviceError))
+        }
         let tap = try createTap(processes: [], deviceUID: outputUID, stream: 0, mute: .keepPlaying)
         defer { destroyTap(tap) }
+        if let orphan = existingAggregate(uid: TapAggregateUID.probe) {
+            TapLog.taps.notice("removing orphaned aggregate uid=\(orphan.uid, privacy: .public) id=\(orphan.id, privacy: .public)")
+            destroyTapAggregate(orphan)
+        }
         let aggregate = try Self.makeAggregate(uid: TapAggregateUID.probe, name: "Sixfold capture probe", tapUID: tap.uid)
         defer { destroyTapAggregate(aggregate) }
 
@@ -168,13 +223,13 @@ public actor CoreAudioProcessTapSystem: ProcessTapSystem {
         let start = clock.now
         let status = AudioDeviceCreateIOProcIDWithBlock(&procID, aggregate.id, nil) { _, _, _, _, _ in }
         let blocked = clock.now - start
-        guard status == noErr, let procID else { throw .failed(status) }
+        guard status == noErr, let procID else { throw Self.failure("probe AudioDeviceCreateIOProcID", status) }
         let startStatus = AudioDeviceStart(aggregate.id, procID)
         if startStatus == noErr {
-            AudioDeviceStop(aggregate.id, procID)
+            Self.logFailure("probe AudioDeviceStop", AudioDeviceStop(aggregate.id, procID))
         }
-        AudioDeviceDestroyIOProcID(aggregate.id, procID)
-        guard startStatus == noErr else { throw .failed(startStatus) }
+        Self.logFailure("probe AudioDeviceDestroyIOProcID", AudioDeviceDestroyIOProcID(aggregate.id, procID))
+        guard startStatus == noErr else { throw Self.failure("probe AudioDeviceStart", startStatus) }
         return blocked
     }
 
@@ -248,8 +303,18 @@ public actor CoreAudioProcessTapSystem: ProcessTapSystem {
         ]
         var id = AudioObjectID(kAudioObjectUnknown)
         let status = AudioHardwareCreateAggregateDevice(description as CFDictionary, &id)
-        guard status == noErr else { throw .failed(status) }
+        guard status == noErr else { throw failure("AudioHardwareCreateAggregateDevice uid=\(uid)", status) }
         return TapAggregate(id: id, uid: uid)
+    }
+
+    private static func logFailure(_ call: String, _ status: OSStatus) {
+        guard status != noErr else { return }
+        TapLog.taps.error("\(call, privacy: .public) failed: \(status, privacy: .public)")
+    }
+
+    private static func failure(_ call: String, _ status: OSStatus) -> TapError {
+        logFailure(call, status)
+        return .failed(status)
     }
 
     private static func address(

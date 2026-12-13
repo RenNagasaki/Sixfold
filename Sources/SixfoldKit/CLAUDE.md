@@ -65,7 +65,8 @@ Root: [CLAUDE.md](../../CLAUDE.md).
 
 ## App routes (M3.5)
 Details: [app-routes.md](app-routes.md) (process catalog, tap system, tap manager, operation chain, capture
-probe and heuristic, statuses, limitations). Read it before changing anything app-route related.
+probe and heuristic, coreaudiod restart, statuses, limitations). Read it before changing anything app-route related.
+Kit log: `os` `Logger` subsystem `dev.sixfold.kit`, category `taps` (failed tap HAL calls, orphan removal, restarts).
 
 ## Models and UI
 - `DisplayText`: localized texts shared by menu and window: route label `"%@ -> %@"`, status (Off; while active

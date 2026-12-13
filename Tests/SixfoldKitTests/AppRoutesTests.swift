@@ -470,6 +470,50 @@ extension Harness {
         #expect(harness.count("createTapAggregate") == 1)
     }
 
+    @Test func aCoreaudiodRestartRebuildsTheTapOfAnEnabledAppRoute() async {
+        controller.start()
+        #expect(await waitUntil { controller.captureProbe == .done })
+        await harness.addApp()
+        await harness.enableAndWait(spotify)
+        #expect(await waitUntil { await harness.tapSystem.restartSubscribers == 1 })
+        #expect(await harness.tapSystem.aggregates[spotifyAggregate]?.id == 2000)
+
+        await harness.tapSystem.emitServiceRestart()
+        #expect(await waitUntil { await harness.tapSystem.aggregates[spotifyAggregate]?.id == 2001 })
+        await controller.awaitTapOperations(for: spotify)
+
+        #expect(await harness.tapSystem.destroyedAggregateIDs.isEmpty)
+        #expect(controller.tapInfo(for: spotify)?.processObjectIDs == [21, 22])
+        #expect(controller.routeMessages[spotify] == nil)
+        #expect(controller.isEnabled(spotify))
+    }
+
+    @Test func aBuildOvertakenByARestartShowsNoMessageAndTheRetryBuildsAgain() async {
+        controller.start()
+        #expect(await waitUntil { controller.captureProbe == .done })
+        await harness.addApp()
+        #expect(await waitUntil { await harness.tapSystem.restartSubscribers == 1 })
+        await harness.tapSystem.hold(.createTapAggregate)
+        await controller.enable(spotify)
+        #expect(await waitUntil { await harness.tapSystem.pendingCount(.createTapAggregate) == 1 })
+        let observersBefore = harness.count("deviceChanges")
+
+        await harness.tapSystem.emitServiceRestart()
+        #expect(await waitUntil { harness.count("deviceChanges") > observersBefore })
+        await harness.tapSystem.release(.createTapAggregate)
+        await controller.awaitTapOperations(for: spotify)
+
+        #expect(controller.routeMessages[spotify] == nil)
+        #expect(controller.tapInfo(for: spotify) == nil)
+
+        harness.retryScheduler.fire()
+        await controller.awaitTapOperations(for: spotify)
+
+        #expect(controller.tapInfo(for: spotify)?.processObjectIDs == [21, 22])
+        #expect(await harness.tapSystem.destroyedAggregateIDs == [2000])
+        #expect(controller.routeMessages[spotify] == nil)
+    }
+
     /// The held build fails, so any retry queued behind it would show up as a second build attempt.
     @Test func retriesWaitForAHeldBuildSoOnlyOneBuildRuns() async {
         await harness.addApp()

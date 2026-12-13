@@ -1,3 +1,4 @@
+import CoreAudio
 import Foundation
 
 public enum StatusMessage: Equatable, Sendable {
@@ -181,6 +182,7 @@ public struct DisplayText: Sendable {
         case .unavailable: l10n(.noteAppRoutesUnavailable)
         case .processGone: l10n(.messageTapProcessGone)
         case .failed(let status): l10n(.messageTapFailed, String(status))
+        case .serviceRestarted: l10n(.messageTapFailed, String(kAudioHardwareUnspecifiedError))
         }
     }
 

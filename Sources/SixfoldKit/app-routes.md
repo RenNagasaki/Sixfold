@@ -18,20 +18,23 @@ Terms: app route (code) / app source (UI) = a route whose input is one app; tap 
   `CFBundleIdentifier`).
 - Tap system (`ProcessTapSystem.swift`): `ProcessTapSystem: Sendable`, every method `async`, the HAL boundary for
   tests; `CoreAudioProcessTapSystem` is an actor on the serial queue `sixfold.taps.operations` (tap and aggregate
-  create/update/destroy, 0.2-0.4 s per rebuild, and the capture probe); reads (default output, channel count,
-  preferred layout) and `deviceChanges` listener blocks use `sixfold.taps.reads`, so a blocked probe never stalls
-  them. It is the only Kit component off the main actor; only `Sendable` values cross (a layout is a label array).
+  create/update/destroy, the UID lookup `existingAggregate(uid:)`, 0.2-0.4 s per rebuild, and the capture probe);
+  reads (default output, channel count, preferred layout) and the `deviceChanges` and `serviceRestarts` listener
+  blocks use `sixfold.taps.reads`, so a blocked probe never stalls them. Failed tap, aggregate and probe HAL calls,
+  removed orphan aggregates and coreaudiod restarts go to the unified log (`TapLog`, subsystem `dev.sixfold.kit`,
+  category `taps`, values public: bundle ids, UIDs, statuses). It is the only Kit component off the main actor; only `Sendable` values cross (a layout is a label array).
   Taps are private, non-mixdown, on stream 0 of the tapped device; tap aggregates contain only the tap (no
   sub-device, drift compensation on), UID `sixfold.apptap:<bundle id>|<output UID>` (stable across rebuilds), name
   "Sixfold tap <app>". Private objects die with the process. `TapError`: `.processGone` (`'!obj'`, the process
-  exited), `.unavailable`, `.failed(OSStatus)`; there is no permission error.
+  exited), `.unavailable`, `.serviceRestarted` (a build overtaken by a coreaudiod restart; no route message, the
+  retry builds again), `.failed(OSStatus)`; there is no permission error.
 - `AppInputMap.map(layout:channels:)` (pure, tested): input map from the tapped device's preferred output layout
   (tags and bitmaps expanded), only the tapped stream's channels; rear labels go to Ls/Rs without side labels, else
   to Lb/Rb; `defaultMap` when L or R is unlabelled.
 - Tap manager (`ProcessTapManager.swift`): `ProcessTapManager` + `CoreProcessTapManager` (`@MainActor`; catalog,
   tap system, `OneShotScheduler`, clock injected). `register`/`unregister` per route key (the controller registers
   every stored app route, so picker and status know the app state while the route is off), `build(key:mute:)`,
-  `teardown` (tap aggregate before tap), `updateProcesses` and `setMute` (in place via
+  `teardown` (tap aggregate before tap; one build per key at a time, a second one fails with 'nope'), `updateProcesses` and `setMute` (in place via
   `kAudioTapPropertyDescription`), `state(for:)` (`.appAbsent` / `.notBuilt` / `.tapping(TapInfo)`),
   `plannedInputMap(for:)`. Tapped device rule (`TappedDeviceRule.choose`, pure): keep the current device while the
   app runs output on it, else the default output if among them, else the first by UID; nothing running -> keep
@@ -39,6 +42,15 @@ Terms: app route (code) / app source (UI) = a route whose input is one app; tap 
   (tapped device, channel count or layout changed; 200 ms debounce; a nominal-rate change alone does not count, the
   engine follows the tap aggregate's own rate events), `.processesChanged` (500 ms), `.appGone`, `.appAppeared`.
   It listens to tapped devices only, never to a tap aggregate.
+- coreaudiod restart (seen 2026-12-12): every tap, aggregate and device listener of the process dies. The manager
+  listens to `kAudioHardwarePropertyServiceRestarted`, drops every recorded tap without HAL calls, emits
+  `.needsRebuild` for each, re-subscribes the device listeners and makes builds in flight throw
+  `.serviceRestarted`. While the server recovers, create and destroy calls can fail with 0x10000004
+  (`MACH_SEND_TIMED_OUT`, 30 s client timeout, blocking the operation queue for every route) and still complete
+  later; a late create leaves an orphan aggregate holding the route's UID, so every later create failed with
+  `kAudioHardwareIllegalOperationError` ('nope') until relaunch. `build` therefore destroys an aggregate holding its
+  UID that no recorded tap owns before it creates one (the probe likewise for its UID); a late destroy is harmless
+  because destroys go by object id. Taps from late creates leak until quit (random UUIDs, no reader, no mute).
 - Operation chain (`RoutesController`): one chain per app route, one tap operation at a time; other routes are
   independent. Every operation re-validates after each await (route still exists, same source, enabled;
   `routeIDs[key]` read fresh) and stops otherwise; `.routeNotFound` from a chained engine call is ignored. The

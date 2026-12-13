@@ -82,7 +82,7 @@ actor FakeProcessTapSystem: ProcessTapSystem {
 
     /// Calls that `hold(_:)` keeps pending after their log entry until `release(_:)`.
     enum HoldPoint: Hashable, Sendable {
-        case createTap, destroyTapAggregate
+        case createTap, createTapAggregate, destroyTapAggregate
     }
 
     let log: CallLog
@@ -90,6 +90,8 @@ actor FakeProcessTapSystem: ProcessTapSystem {
     private(set) var defaultOutput: String?
     private(set) var taps: [AudioObjectID: Tap] = [:]
     private(set) var aggregates: [String: TapAggregate] = [:]
+    private(set) var destroyedAggregateIDs: [AudioObjectID] = []
+    private var restartContinuations: [AsyncStream<Void>.Continuation] = []
     private var nextTapID: AudioObjectID = 1000
     private var nextAggregateID: AudioObjectID = 2000
     private var failure: (error: TapError, step: BuildStep)?
@@ -176,6 +178,28 @@ actor FakeProcessTapSystem: ProcessTapSystem {
         await withCheckedContinuation { holdWaiters[point, default: []].append($0) }
     }
 
+    /// An aggregate the server created after the client's create had already failed (timeout).
+    @discardableResult
+    func leaveOrphanAggregate(uid: String) -> TapAggregate {
+        let aggregate = TapAggregate(id: nextAggregateID, uid: uid)
+        nextAggregateID += 1
+        aggregates[uid] = aggregate
+        return aggregate
+    }
+
+    /// coreaudiod restarted: every tap and aggregate is gone, except `keepingAggregates` (late creates).
+    func emitServiceRestart(keepingAggregates: [String] = []) {
+        taps = [:]
+        aggregates = aggregates.filter { entry in keepingAggregates.contains(entry.0) }
+        for continuation in restartContinuations {
+            continuation.yield()
+        }
+    }
+
+    var restartSubscribers: Int {
+        restartContinuations.count
+    }
+
     func emitDeviceChange(_ uid: String) {
         for continuation in changeContinuations[uid] ?? [] {
             continuation.yield()
@@ -217,8 +241,9 @@ actor FakeProcessTapSystem: ProcessTapSystem {
         taps[tap.id] = nil
     }
 
-    func createTapAggregate(uid: String, name: String, tap: ProcessTap) throws(TapError) -> TapAggregate {
+    func createTapAggregate(uid: String, name: String, tap: ProcessTap) async throws(TapError) -> TapAggregate {
         log.append("createTapAggregate uid=\(uid) name=\(name) tap=\(tap.id)")
+        await waitIfHeld(.createTapAggregate)
         if let failure, failure.step == .aggregate {
             self.failure = nil
             throw failure.error
@@ -233,7 +258,20 @@ actor FakeProcessTapSystem: ProcessTapSystem {
     func destroyTapAggregate(_ aggregate: TapAggregate) async {
         log.append("destroyTapAggregate uid=\(aggregate.uid)")
         await waitIfHeld(.destroyTapAggregate)
-        aggregates[aggregate.uid] = nil
+        destroyedAggregateIDs.append(aggregate.id)
+        if aggregates[aggregate.uid]?.id == aggregate.id {
+            aggregates[aggregate.uid] = nil
+        }
+    }
+
+    func existingAggregate(uid: String) -> TapAggregate? {
+        aggregates[uid]
+    }
+
+    func serviceRestarts() -> AsyncStream<Void> {
+        let (stream, continuation) = AsyncStream.makeStream(of: Void.self)
+        restartContinuations.append(continuation)
+        return stream
     }
 
     func probeCapture() async throws(TapError) -> Duration {
