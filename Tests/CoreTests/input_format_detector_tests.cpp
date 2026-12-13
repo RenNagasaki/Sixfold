@@ -26,9 +26,9 @@ double dbfs(double db) {
 // Per role: sine amplitude (0 = silent) and frequency; the signal continues across feeds.
 class Feeder {
 public:
-    explicit Feeder(std::uint8_t mask = kAll, float holdSec = 10.0f) {
+    explicit Feeder(std::uint8_t mask = kAll, float holdSec = 10.0f, double rate = kRate) : rate_(rate) {
         detector.setWiredMask(mask);
-        detector.prepare(kRate);
+        detector.prepare(rate);
         detector.setHoldSec(holdSec);
         for (std::size_t r = 0; r < InputFormatDetector::kRoles; ++r) {
             buffers_[r].assign(8192, 0.0f);
@@ -42,16 +42,50 @@ public:
     }
 
     void silenceAll() { amplitude_.fill(0.0); }
+    void stereo(double amplitude = 0.1) {
+        set(0, amplitude);
+        set(1, amplitude);
+    }
 
     void feed(std::size_t chunk) {
         for (std::size_t r = 0; r < InputFormatDetector::kRoles; ++r) {
             for (std::size_t i = 0; i < chunk; ++i) {
-                const double t = static_cast<double>(frame_ + i) / kRate;
+                const double t = static_cast<double>(frame_ + i) / rate_;
                 buffers_[r][i] = static_cast<float>(amplitude_[r] * std::sin(2.0 * kPi * hz_[r] * t));
             }
         }
         detector.process(pointers_.data(), chunk);
         frame_ += chunk;
+    }
+
+    void feedChunks(std::size_t chunk, std::uint64_t count) {
+        for (std::uint64_t i = 0; i < count; ++i) {
+            feed(chunk);
+        }
+    }
+
+    // Feeds chunks until the format is target or maxFrames are fed; returns the frame reached, 0 if never.
+    std::uint64_t feedUntil(std::size_t chunk, InputFormat target, std::uint64_t maxFrames) {
+        const std::uint64_t end = frame_ + maxFrames;
+        while (frame_ < end) {
+            feed(chunk);
+            if (format() == target) {
+                return frame_;
+            }
+        }
+        return 0;
+    }
+
+    // Feeds count chunks and returns how many of them left the format at something other than expected.
+    std::uint64_t feedChunksExpecting(std::size_t chunk, std::uint64_t count, InputFormat expected) {
+        std::uint64_t misses = 0;
+        for (std::uint64_t i = 0; i < count; ++i) {
+            feed(chunk);
+            if (format() != expected) {
+                ++misses;
+            }
+        }
+        return misses;
     }
 
     void feedFrames(std::size_t chunk, std::uint64_t frames) {
@@ -71,79 +105,213 @@ private:
     std::array<double, InputFormatDetector::kRoles> amplitude_{};
     std::array<double, InputFormatDetector::kRoles> hz_{};
     std::uint64_t frame_ = 0;
+    double rate_;
 };
 
-// Brings a feeder to 5.1 with L, R and C at -20 dBFS (one second of 512-frame chunks).
+// Brings a feeder to 5.1 with L, R and C at -20 dBFS (2.5 s of 512-frame chunks).
 void reach51(Feeder& f) {
     f.set(0, 0.1);
     f.set(1, 0.1);
     f.set(2, 0.1);
-    f.feedFrames(512, 48128);
+    f.feedFrames(512, 120 * 1024);
     REQUIRE(f.format() == InputFormat::Surround51);
 }
 
 }
+
+constexpr std::uint64_t kSec512 = 94; // 512-frame chunks per second, rounded up (48128 frames)
 
 TEST_CASE("detector reports none until a wired role is active, stereo for L/R only") {
     Feeder f;
     CHECK(f.format() == InputFormat::None);
     f.feedFrames(512, 5120);
     CHECK(f.format() == InputFormat::None);
-    f.set(0, 0.5);
-    f.set(1, 0.5);
+    f.stereo(0.5);
     f.feed(512);
     CHECK(f.format() == InputFormat::Stereo);
     f.feedFrames(512, 48128);
     CHECK(f.format() == InputFormat::Stereo);
 }
 
-TEST_CASE("detector attack: C at -70 dBFS is 5.1 after the 2nd 512-frame chunk, not after the 1st") {
+TEST_CASE("detector: a stream that starts with 5.1 is detected after 2 s of input") {
+    SUBCASE("512-frame chunks: stereo at 95744, 5.1 at 96256") {
+        Feeder f;
+        f.stereo();
+        f.set(2, 0.1);
+        f.feed(512);
+        CHECK(f.format() == InputFormat::Stereo);
+        CHECK(f.feedUntil(512, InputFormat::Surround51, 10 * 48000) == 96256);
+    }
+    SUBCASE("32-frame chunks: stereo at 95520, 5.1 at 96000") {
+        Feeder f;
+        f.stereo();
+        f.set(2, 0.1);
+        f.feedChunks(32, 95520 / 32);
+        CHECK(f.format() == InputFormat::Stereo);
+        CHECK(f.feedUntil(32, InputFormat::Surround51, 10 * 48000) == 96000);
+    }
+}
+
+TEST_CASE("detector: an onset during stereo is detected after more than 75 % of the 2 s span, 72704 frames") {
     Feeder f;
-    f.set(0, 0.5);
-    f.set(1, 0.5);
-    f.set(2, dbfs(-70.0));
+    f.stereo();
+    f.feedChunks(512, 5 * kSec512);
+    REQUIRE(f.format() == InputFormat::Stereo);
+    const std::uint64_t onset = f.frame();
+    f.set(2, 0.1);
+    f.feedChunks(512, 141);
+    CHECK(f.format() == InputFormat::Stereo);
     f.feed(512);
+    CHECK(f.format() == InputFormat::Surround51);
+    CHECK(f.frame() - onset == 72704);
+}
+
+TEST_CASE("detector: a 1.4 s C burst during stereo never switches") {
+    Feeder f;
+    f.stereo();
+    f.feedChunks(512, 5 * kSec512);
+    f.set(2, 0.1);
+    CHECK(f.feedChunksExpecting(512, 131, InputFormat::Stereo) == 0);
+    f.set(2, 0.0);
+    CHECK(f.feedChunksExpecting(512, 10 * kSec512, InputFormat::Stereo) == 0);
+}
+
+TEST_CASE("detector: 1 s C bursts every 3 s during stereo never switch (60 s)") {
+    Feeder f;
+    f.stereo();
+    std::uint64_t misses = 0;
+    for (int period = 0; period < 20; ++period) {
+        f.set(2, 0.1);
+        misses += f.feedChunksExpecting(512, kSec512, InputFormat::Stereo);
+        f.set(2, 0.0);
+        misses += f.feedChunksExpecting(512, 2 * kSec512, InputFormat::Stereo);
+    }
+    CHECK(misses == 0);
+}
+
+TEST_CASE("detector: gaps in the C activity are tolerated above 75 %, not below") {
+    const auto run = [](std::uint64_t onFrames) {
+        Feeder f;
+        f.stereo();
+        while (f.frame() < 30 * 48000) {
+            f.set(2, f.frame() % 24000 < onFrames ? 0.1 : 0.0);
+            f.feed(512);
+            if (f.format() == InputFormat::Surround51) {
+                return f.frame();
+            }
+        }
+        return std::uint64_t{0};
+    };
+    CHECK(run(19200) == 96256);
+    CHECK(run(14400) == 0);
+}
+
+TEST_CASE("detector: the activity threshold is -60 dBFS sample peak") {
+    SUBCASE("C at -59 dBFS is 5.1 at 96256") {
+        Feeder f;
+        f.stereo();
+        f.set(2, dbfs(-59.0));
+        CHECK(f.feedUntil(512, InputFormat::Surround51, 10 * 48000) == 96256);
+    }
+    SUBCASE("C at -61 dBFS stays stereo for 30 s") {
+        Feeder f;
+        f.stereo();
+        f.set(2, dbfs(-61.0));
+        CHECK(f.feedChunksExpecting(512, 30 * kSec512, InputFormat::Stereo) == 0);
+    }
+    SUBCASE("L/R at -61 dBFS report none after 5 s") {
+        Feeder f;
+        f.stereo(dbfs(-61.0));
+        f.feedChunks(512, 5 * kSec512);
+        CHECK(f.format() == InputFormat::None);
+    }
+    SUBCASE("L/R at -59 dBFS report stereo after the first window") {
+        Feeder f;
+        f.stereo(dbfs(-59.0));
+        f.feed(512);
+        CHECK(f.format() == InputFormat::Stereo);
+    }
+}
+
+TEST_CASE("detector: inactive runs shorter than 2 s neither count nor reset the attack") {
+    Feeder f;
+    f.stereo();
+    f.set(2, 0.1);
+    f.feedChunks(512, 141);
+    f.silenceAll();
+    f.feedChunks(512, 179);
+    f.stereo();
+    f.set(2, 0.1);
+    f.feedChunks(512, 46);
+    CHECK(f.frame() == 187392);
     CHECK(f.format() == InputFormat::Stereo);
     f.feed(512);
     CHECK(f.format() == InputFormat::Surround51);
 }
 
-TEST_CASE("detector attack: a 40 Hz LFE-only sine at -70 dBFS with 32-frame chunks is 5.1 within 40 ms") {
-    Feeder f;
-    f.set(3, dbfs(-70.0), 40.0);
-    std::uint64_t detectedAt = 0;
-    while (f.frame() < 48000 && detectedAt == 0) {
-        f.feed(32);
-        if (f.format() == InputFormat::Surround51) {
-            detectedAt = f.frame();
+TEST_CASE("detector: 2 s of inactive windows clear the attack history") {
+    const auto run = [](std::uint64_t gapChunks) {
+        Feeder f;
+        while (f.frame() < 60 * 48000) {
+            f.stereo();
+            f.set(2, 0.1);
+            f.feedChunks(512, 132);
+            f.silenceAll();
+            f.feedChunks(512, gapChunks);
+            if (f.format() == InputFormat::Surround51) {
+                return true;
+            }
         }
-    }
-    MESSAGE("LFE-only 40 Hz at -70 dBFS detected after " << detectedAt << " frames");
-    CHECK(detectedAt == 960);
-    CHECK(detectedAt <= 1920);
+        return false;
+    };
+    CHECK_FALSE(run(188));
+    CHECK(run(179));
 }
 
-TEST_CASE("detector ignores C at -90 dBFS") {
+TEST_CASE("detector: a 40 Hz LFE-only sine at -50 dBFS with 32-frame chunks is 5.1 at 96000") {
     Feeder f;
-    f.set(0, 0.5);
-    f.set(1, 0.5);
-    f.set(2, dbfs(-90.0));
-    f.feedFrames(512, 10 * 48128);
-    CHECK(f.format() == InputFormat::Stereo);
+    f.set(3, dbfs(-50.0), 40.0);
+    CHECK(f.feedUntil(32, InputFormat::Surround51, 10 * 48000) == 96000);
 }
 
 TEST_CASE("detector accumulates peaks across chunks until the 10 ms window is full") {
     Feeder f;
-    f.set(0, 0.5);
-    f.set(1, 0.5);
+    f.stereo(0.5);
     // C is active in one 32-frame chunk of every 15-chunk (480-frame) window.
-    for (int window = 0; window < 2; ++window) {
+    std::uint64_t detectedAt = 0;
+    for (int window = 0; window < 300 && detectedAt == 0; ++window) {
         for (int chunk = 0; chunk < 15; ++chunk) {
             f.set(2, chunk == 3 ? 0.1 : 0.0);
             f.feed(32);
         }
-        CHECK(f.format() == (window == 0 ? InputFormat::Stereo : InputFormat::Surround51));
+        if (f.frame() == 95520) {
+            CHECK(f.format() == InputFormat::Stereo);
+        }
+        if (f.format() == InputFormat::Surround51) {
+            detectedAt = f.frame();
+        }
     }
+    CHECK(detectedAt == 96000);
+}
+
+TEST_CASE("detector: after a release the attack starts from an empty history") {
+    Feeder f(kAll, 5.0f);
+    reach51(f);
+    f.set(2, 0.0);
+    REQUIRE(f.feedUntil(512, InputFormat::Stereo, 10 * 48000) != 0);
+    f.set(2, 0.1);
+    CHECK(f.feedChunksExpecting(512, 131, InputFormat::Stereo) == 0);
+    f.set(2, 0.0);
+    CHECK(f.feedChunksExpecting(512, 10 * kSec512, InputFormat::Stereo) == 0);
+}
+
+TEST_CASE("detector at 11025 Hz with 64-frame chunks: stereo at 22016, 5.1 at 22144") {
+    Feeder f(kAll, 10.0f, 11025.0);
+    f.stereo();
+    f.set(2, 0.1);
+    f.feedChunks(64, 22016 / 64);
+    CHECK(f.format() == InputFormat::Stereo);
+    CHECK(f.feedUntil(64, InputFormat::Surround51, 11025) == 22144);
 }
 
 TEST_CASE("detector release: 5.1 after hold - 1 window, stereo after hold + 1 window") {
@@ -211,23 +379,21 @@ TEST_CASE("detector keeps 5.1 through 120 s of total silence; silence does not c
     CHECK(f.format() == InputFormat::Stereo);
 }
 
-TEST_CASE("detector reports 7.1 for Lb at -60 dBFS, with and without the 5.1 group") {
+TEST_CASE("detector reports 7.1 for Lb at -50 dBFS, with and without the 5.1 group") {
     SUBCASE("with the 5.1 group active") {
         Feeder f;
         reach51(f);
-        f.set(6, dbfs(-60.0));
-        f.feedFrames(512, 1024);
-        CHECK(f.format() == InputFormat::Surround71);
+        const std::uint64_t onset = f.frame();
+        f.set(6, dbfs(-50.0));
+        CHECK(f.feedUntil(512, InputFormat::Surround71, 10 * 48000) == onset + 72704);
     }
     SUBCASE("with the 5.1 group silent") {
         Feeder f;
-        f.set(0, 0.1);
-        f.set(1, 0.1);
-        f.set(6, dbfs(-60.0));
+        f.stereo();
+        f.set(6, dbfs(-50.0));
         f.feed(512);
         CHECK(f.format() == InputFormat::Stereo);
-        f.feed(512);
-        CHECK(f.format() == InputFormat::Surround71);
+        CHECK(f.feedUntil(512, InputFormat::Surround71, 10 * 48000) == 96256);
         f.feedFrames(512, 60 * 48000);
         CHECK(f.format() == InputFormat::Surround71);
     }
@@ -238,7 +404,7 @@ TEST_CASE("detector falls from 7.1 to 5.1 when Lb/Rb stay silent for the hold wh
     f.set(2, 0.1);
     f.set(6, 0.1);
     f.set(7, 0.1);
-    f.feedFrames(512, 48128);
+    f.feedChunks(512, 188);
     REQUIRE(f.format() == InputFormat::Surround71);
     f.set(6, 0.0);
     f.set(7, 0.0);
@@ -254,14 +420,14 @@ TEST_CASE("detector ignores unwired roles") {
         f.set(0, 0.1);
         f.set(1, 0.1);
         f.set(2, 0.5);
-        f.feedFrames(512, 48128);
+        f.feedFrames(512, 3 * 48000);
         CHECK(f.format() == InputFormat::Stereo);
     }
     SUBCASE("only an unwired role carries signal") {
         Feeder f(0x3F);
         f.set(6, 0.5);
         f.set(7, 0.5);
-        f.feedFrames(512, 48128);
+        f.feedFrames(512, 3 * 48000);
         CHECK(f.format() == InputFormat::None);
     }
     SUBCASE("null pointer for a wired role reads as silence") {
@@ -292,13 +458,17 @@ TEST_CASE("detector hold is clamped to 5..60 s and ignores non-finite values") {
     CHECK(detector.holdSec() == 17.5f);
 }
 
-TEST_CASE("detector process does not allocate") {
+TEST_CASE("detector process does not allocate through attack, detection and silence clear") {
     Feeder f;
-    f.set(0, 0.1);
-    f.set(2, 0.1);
-    f.set(6, 0.1);
+    f.stereo();
     sixfold::test::AllocationScope scope;
-    f.feedFrames(32, 48000);
+    f.feedFrames(32, 24000);
+    for (std::size_t role = 2; role < InputFormatDetector::kRoles; ++role) {
+        f.set(role, 0.1);
+    }
+    f.feedFrames(32, 4 * 48000 - 24000);
+    f.silenceAll();
+    f.feedFrames(32, 2 * 48000 + 4800);
     CHECK(scope.allocations() == 0);
     CHECK(scope.deallocations() == 0);
     CHECK(f.format() == InputFormat::Surround71);

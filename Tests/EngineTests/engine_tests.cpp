@@ -434,7 +434,8 @@ TEST_CASE("engine passthrough reads an interleaved 8-channel input and folds 7.1
         config.input_extra[i] = 5 - i;
     }
     const SfRouteId id = rig.addRunning(config);
-    rig.pump.run(10);
+    // The detector needs 2 s of input (188 blocks from the start) plus the 100 ms crossfade.
+    rig.pump.run(200);
     checkLastBlock(rig, kOut, {0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.0, 0.0});
     SfStats s = rig.stats(id);
     CHECK(s.input_format == SF_FORMAT_5_1);
@@ -442,10 +443,12 @@ TEST_CASE("engine passthrough reads an interleaved 8-channel input and folds 7.1
 
     const std::vector<Call> before = rig.fake.calls();
     backs = true;
-    rig.pump.run(10);
+    // 142 group-active windows of the full attack history, then the 50 ms fold ramp.
+    rig.pump.run(160);
     s = rig.stats(id);
     CHECK(s.input_format == SF_FORMAT_7_1);
-    CHECK(s.mode_switches == 0);
+    // The one switch is the auto crossfade to passthrough after the 2 s attack; the fold adds none.
+    CHECK(s.mode_switches == 1);
     const double fold = 0.70710678;
     checkLastBlock(rig, kOut, {0.8, 0.7, 0.6, 0.5, fold * (0.4 + 0.2), fold * (0.3 + 0.1), 0.0, 0.0});
     CHECK(rig.fake.calls() == before);
@@ -465,7 +468,7 @@ TEST_CASE("engine set_route_mode and set_route_detect_hold apply live without a 
     config.mode = SF_MODE_UPMIX;
     config.detect_hold_sec = 60.0f;
     const SfRouteId id = rig.addRunning(config);
-    rig.pump.run(5);
+    rig.pump.run(180);
     CHECK(rig.stats(id).input_format == SF_FORMAT_5_1);
     CHECK(rig.stats(id).active_mode == SF_ACTIVE_UPMIX);
     CHECK(rig.pump.peak(kOut, 2) == 0.0);

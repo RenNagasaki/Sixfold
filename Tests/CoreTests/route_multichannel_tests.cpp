@@ -137,7 +137,7 @@ TEST_CASE("route in passthrough is transparent for 6 and 8 roles: residual, ampl
         const DeviceClock clock{kRate, 0.0, 512, 512, 0.0, 0.0};
         ClockSim sim(clock, clock, 31);
         sim.runUntil(
-            3.0, [&](std::size_t frames, double t) { h.push(frames, t); },
+            4.5, [&](std::size_t frames, double t) { h.push(frames, t); },
             [&](std::size_t frames, double t) { h.pull(frames, t); });
         const RouteStats stats = h.route.stats();
         CHECK(stats.inputFormat == (mask == kMask71 ? InputFormat::Surround71 : InputFormat::Surround51));
@@ -145,7 +145,8 @@ TEST_CASE("route in passthrough is transparent for 6 and 8 roles: residual, ampl
         CHECK(stats.modeSwitches == 0);
         CHECK(stats.underruns == 0);
 
-        const std::size_t from = 72000;
+        // After the 2 s attack (input 96256), the 50 ms fold ramp and the route latency.
+        const std::size_t from = 110000;
         const std::size_t to = from + 60000;
         const double omega = outputOmega(stats.ratio);
         double phases[Route::kChannelsOut] = {};
@@ -185,11 +186,16 @@ TEST_CASE("route in passthrough delivers an impulse on every 5.1 role after the 
     }
 }
 
+// C starts at chunk 282, when the detector's 2 s attack history is already full of stereo windows; 5.1 is then
+// detected after 142 group-active 512-frame windows.
+constexpr std::uint64_t kOnset = 282 * 512;
+constexpr std::uint64_t kAttackAfterOnset = 142 * 512;
+
 TEST_CASE("route auto switches stereo -> 5.1 -> stereo with click-free crossfades") {
     const auto signal = [](std::uint64_t frame, Roles& roles) {
         roles[0] = static_cast<float>(sineAt(frame, kToneHz));
         roles[1] = static_cast<float>(sineAt(frame, 1500.0, 0.4));
-        if (frame >= 24000 && frame < 48000) {
+        if (frame >= kOnset && frame < kOnset + 3 * 48000) {
             roles[2] = static_cast<float>(sineAt(frame, 700.0, 0.3));
         }
     };
@@ -200,7 +206,7 @@ TEST_CASE("route auto switches stereo -> 5.1 -> stereo with click-free crossfade
     std::vector<MixEvent> events;
     std::uint64_t seen = 0;
     sim.runUntil(
-        6.8, [&](std::size_t frames, double time) { t.push(frames, time); },
+        11.5, [&](std::size_t frames, double time) { t.push(frames, time); },
         [&](std::size_t frames, double time) {
             const std::uint64_t blockStart = t.x.outputFrames;
             t.pull(frames, time);
@@ -211,10 +217,10 @@ TEST_CASE("route auto switches stereo -> 5.1 -> stereo with click-free crossfade
     CHECK(events[0].toPassthrough);
     CHECK_FALSE(events[1].toPassthrough);
     MESSAGE("switch to passthrough at output frame " << events[0].frame << ", back to upmix at " << events[1].frame);
-    CHECK(events[0].frame >= 24000);
-    CHECK(events[0].frame <= 24000 + 2400);
-    CHECK(events[1].frame >= 48000 + 5 * 48000 - 2400);
-    CHECK(events[1].frame <= 48000 + 5 * 48000 + 2400);
+    CHECK(events[0].frame >= kOnset + kAttackAfterOnset);
+    CHECK(events[0].frame <= kOnset + kAttackAfterOnset + 2400);
+    CHECK(events[1].frame >= 528896 - 2400);
+    CHECK(events[1].frame <= 528896 + 2400);
     CHECK(stats.inputFormat == InputFormat::Stereo);
     CHECK(stats.activeMode == ActiveMode::Upmix);
     CHECK(stats.underruns == 0);
@@ -224,6 +230,28 @@ TEST_CASE("route auto switches stereo -> 5.1 -> stereo with click-free crossfade
     const double error = mixError(t, a, 0, t.x.output[0].size());
     MESSAGE("auto switch click metric " << error);
     CHECK(error <= kClickLimit);
+}
+
+TEST_CASE("route auto ignores a 1.4 s C burst during stereo") {
+    Harness h(
+        RouteFormat{kRate, kRate, 512, 2.0}, UpmixParams{},
+        [](std::uint64_t frame, Roles& roles) {
+            roles[0] = static_cast<float>(sineAt(frame, kToneHz));
+            roles[1] = static_cast<float>(sineAt(frame, 1500.0, 0.4));
+            if (frame >= kOnset && frame < kOnset + 131 * 512) {
+                roles[2] = static_cast<float>(sineAt(frame, 700.0, 0.3));
+            }
+        },
+        false, kMask51);
+    const DeviceClock clock{kRate, 0.0, 512, 512, 0.0, 0.0};
+    ClockSim sim(clock, clock, 43);
+    sim.runUntil(
+        8.0, [&](std::size_t frames, double t) { h.push(frames, t); },
+        [&](std::size_t frames, double t) { h.pull(frames, t); });
+    const RouteStats stats = h.route.stats();
+    CHECK(stats.modeSwitches == 0);
+    CHECK(stats.activeMode == ActiveMode::Upmix);
+    CHECK(stats.inputFormat == InputFormat::Stereo);
 }
 
 TEST_CASE("route manual overrides and a reversal 50 ms into a crossfade are click-free") {
@@ -386,7 +414,7 @@ TEST_CASE("route with only Lb/Rb active detects 7.1 and folds them into Ls/Rs at
     const DeviceClock clock{kRate, 0.0, 512, 512, 0.0, 0.0};
     ClockSim sim(clock, clock, 67);
     sim.runUntil(
-        2.0, [&](std::size_t frames, double t) { h.push(frames, t); },
+        4.0, [&](std::size_t frames, double t) { h.push(frames, t); },
         [&](std::size_t frames, double t) { h.pull(frames, t); });
     const RouteStats stats = h.route.stats();
     CHECK(stats.inputFormat == InputFormat::Surround71);
@@ -394,8 +422,8 @@ TEST_CASE("route with only Lb/Rb active detects 7.1 and folds them into Ls/Rs at
     const double omega = outputOmega(stats.ratio);
     for (std::size_t c : {4, 5}) {
         CAPTURE(c);
-        const SineFit fit = fitSine(h.output[c], 48000, 96000, omega);
-        const double residual = fitResidualPeak(h.output[c], fit, 48000, 96000);
+        const SineFit fit = fitSine(h.output[c], 120000, 168000, omega);
+        const double residual = fitResidualPeak(h.output[c], fit, 120000, 168000);
         MESSAGE("output " << c << ": amplitude " << fit.amplitude() << ", residual " << residual);
         CHECK(std::fabs(fit.amplitude() - 0.70710678 * kAmplitude) <= 1e-4);
         CHECK(residual <= 1e-4);
@@ -454,10 +482,9 @@ TEST_CASE("route push and pull with 8 roles do not allocate through detector, cr
             const double t = static_cast<double>(frame) / 44100.0;
             roles[0] = tableSine(frame, 0.5);
             roles[1] = tableSine(frame + 7, 0.4);
-            if (t >= 0.5 && t < 1.5) {
+            // Long enough for the 2 s attack before the manual Upmix at 2.2 s.
+            if (t < 2.5) {
                 roles[2] = tableSine(frame, 0.3);
-            }
-            if (t >= 1.0 && t < 2.0) {
                 roles[6] = tableSine(frame, 0.2);
             }
         },

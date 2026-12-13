@@ -27,10 +27,19 @@ Root: [CLAUDE.md](../../CLAUDE.md).
 - Roles L R C LFE Ls Rs Lb Rb (index 0..7, `InputRole`); `Route::prepare(format, params, wiredMask)` (L/R always
   wired). Ring, resampler and input meter carry only the wired roles (2..8 planar slots in role order).
   `readMeters` returns the input snapshot indexed by role (channels = highest wired role + 1, unwired 0).
-- `InputFormatDetector` (input thread, raw input before the ring): window = max(pushed chunk, 10 ms), active =
-  sample peak >= 1e-4; 5.1 group C LFE Ls Rs, 7.1 group Lb Rb; attack 20 ms of consecutive active windows; release
-  after the hold (5..60 s, default 10 s, atomic, applies to frames already counted) of windows with the group
-  inactive and a wired role outside it active; total-silence windows neither count nor reset. `InputFormat`
+- `InputFormatDetector` (input thread, raw input before the ring): window = max(pushed chunk, 10 ms), a role is
+  active at sample peak >= 1e-3 (-60 dBFS; the same threshold gives None vs Stereo, so quieter sources show "no
+  signal" while the meters move); 5.1 group C LFE Ls Rs, 7.1 group Lb Rb.
+  Attack (M4, against notification sounds): per group a fixed ring (256 entries, no allocation) of the windows with any
+  wired role active, trimmed to the last >= 2 s; detected when that span is >= 2 s and the group-active frames are >
+  75 % of it. Gaps inside the span are tolerated. Effective: 72704 frames (about 1.5 s) after an onset during stereo,
+  96256 frames (2 s) when a stream starts with 5.1 (512-frame chunks); a burst shorter than 1.5 s minus two windows
+  never switches unless other group activity lies in the last 2 s of active input. Windows without any active role are
+  skipped; a run of them summing to >= 2 s (whole windows) clears both attack histories. The history is also cleared
+  on detection and release.
+  Release after the hold (5..60 s, default 10 s, atomic, applies to frames already counted) of windows with the group
+  inactive and a wired role outside it active; silent windows do not count. Every route start or restart begins with
+  an empty detector: 5.1 content plays upmixed for 2 s, then crossfades (one counted mode switch). `InputFormat`
   values match `SfInputFormat`.
 - `Passthrough`: L R C LFE copied (memcpy), Ls' = g*Ls + f*Lb, Rs' = g*Rs + f*Rb, (g, f) ramps (1, 0) <->
   (0.70710678, 0.70710678) over 50 ms raised cosine on detected 7.1. The stage is bit-exact (identity) while

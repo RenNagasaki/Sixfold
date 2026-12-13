@@ -70,11 +70,13 @@ flowchart LR
 - **Build:** SwiftPM for app and core; the C++ core also builds standalone with CMake (reuse for AU/driver).
 - **Upmix:** two latency modes. Video (time-domain matrix, about 24 ms internal at 512 buffers) first;
   music mode (STFT primary-ambient extraction, ~50-100 ms) in M5.
-- Real multichannel input (signal on C/LFE/rears, up to 8 input roles L R C LFE Ls Rs Lb Rb) is detected
-  (-80 dBFS, 20 ms attack, hold 5-60 s) and passed through, 7.1 folded to 5.1 at -3 dB, with a manual override
-  per route (M2). The passthrough stage is bit-exact (identity); end to end it is transparent within 1e-4
-  because the drift resampler stays in the route. Upmix and passthrough crossfade over 100 ms; input seams
-  (device gaps, overruns, discards) are dipped, output gaps faded in.
+- Real multichannel input (signal on C/LFE/rears, up to 8 input roles L R C LFE Ls Rs Lb Rb) is detected (-60 dBFS,
+  more than 75 % activity over a sliding 2 s span so sounds shorter than about 1.5 s such as notifications do not
+  switch, history cleared after 2 s of silence, hold 5-60 s; M4; after every route start or restart 5.1 plays upmixed
+  for 2 s before the crossfade, and sources below -60 dBFS show "no signal") and passed through, 7.1 folded to 5.1 at
+  -3 dB, with a manual override per route (M2). The passthrough stage is bit-exact (identity); end to end it is
+  transparent within 1e-4 because the drift resampler stays in the route. Upmix and passthrough crossfade over 100 ms;
+  input seams (device gaps, overruns, discards) are dipped, output gaps faded in.
 - **App capture permission (M3.5):** the audio capture prompt blocks the thread that creates the first IOProc on a
   tap aggregate, and while it is open the HAL blocks starting any device of the process. So a capture probe runs
   off the main actor at every launch, and no route can be enabled until it returns. A denied tap reports no error

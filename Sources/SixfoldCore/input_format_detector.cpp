@@ -1,6 +1,7 @@
 #include "sixfold/input_format_detector.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 
 namespace sixfold {
@@ -8,7 +9,11 @@ namespace sixfold {
 void InputFormatDetector::prepare(double inputRate) {
     rate_ = inputRate;
     windowFrames_ = std::max<std::uint64_t>(1, static_cast<std::uint64_t>(std::llround(kWindowSec * inputRate)));
-    attackFrames_ = std::max<std::uint64_t>(1, static_cast<std::uint64_t>(std::llround(kAttackSec * inputRate)));
+    attackSpanFrames_ =
+        std::max<std::uint64_t>(1, static_cast<std::uint64_t>(std::llround(kAttackSpanSec * inputRate)));
+    silenceClearFrames_ =
+        std::max<std::uint64_t>(1, static_cast<std::uint64_t>(std::llround(kSilenceClearSec * inputRate)));
+    assert((kHistoryCapacity - 1) * windowFrames_ >= attackSpanFrames_ + windowFrames_);
     reset();
 }
 
@@ -16,6 +21,7 @@ void InputFormatDetector::reset() {
     windowFill_ = 0;
     windowActive_ = 0;
     anyActive_ = false;
+    inactiveRun_ = 0;
     group51_ = Group{kGroup51};
     group71_ = Group{kGroup71};
     format_.store(static_cast<int>(InputFormat::None), std::memory_order_release);
@@ -55,9 +61,16 @@ void InputFormatDetector::closeWindow() {
     const std::uint8_t active = windowActive_ & wired_;
     if (active != 0) {
         anyActive_ = true;
+        inactiveRun_ = 0;
+        updateGroup(group51_, active);
+        updateGroup(group71_, active);
+    } else {
+        inactiveRun_ += windowFill_;
+        if (inactiveRun_ >= silenceClearFrames_) {
+            group51_.clearHistory();
+            group71_.clearHistory();
+        }
     }
-    updateGroup(group51_, active);
-    updateGroup(group71_, active);
     windowFill_ = 0;
     windowActive_ = 0;
 
@@ -72,20 +85,56 @@ void InputFormatDetector::closeWindow() {
     format_.store(static_cast<int>(format), std::memory_order_release);
 }
 
+void InputFormatDetector::Group::clearHistory() {
+    head = 0;
+    count = 0;
+    spanFrames = 0;
+    activeFrames = 0;
+}
+
+void InputFormatDetector::Group::popOldest() {
+    const Entry& oldest = history[head];
+    spanFrames -= oldest.frames;
+    if (oldest.active) {
+        activeFrames -= oldest.frames;
+    }
+    head = (head + 1) % kHistoryCapacity;
+    --count;
+}
+
+void InputFormatDetector::appendToHistory(Group& group, bool active) const {
+    if (group.count == kHistoryCapacity) {
+        group.popOldest();
+    }
+    const auto frames = static_cast<std::uint32_t>(windowFill_);
+    group.history[(group.head + group.count) % kHistoryCapacity] = Entry{frames, active};
+    ++group.count;
+    group.spanFrames += frames;
+    if (active) {
+        group.activeFrames += frames;
+    }
+    while (group.count > 1 && group.spanFrames - group.history[group.head].frames >= attackSpanFrames_) {
+        group.popOldest();
+    }
+}
+
 void InputFormatDetector::updateGroup(Group& group, std::uint8_t active) {
-    if ((active & group.mask) != 0) {
-        group.release = 0;
-        if (!group.detected) {
-            group.attack += windowFill_;
-            if (group.attack >= attackFrames_) {
-                group.detected = true;
-                group.attack = 0;
-            }
+    const bool groupActive = (active & group.mask) != 0;
+    if (!group.detected) {
+        appendToHistory(group, groupActive);
+        // 0.75 is a binary fraction, so the product is exact for every frame count below 2^53.
+        if (group.spanFrames >= attackSpanFrames_ &&
+            static_cast<double>(group.activeFrames) > kAttackActiveFraction * static_cast<double>(group.spanFrames)) {
+            group.detected = true;
+            group.clearHistory();
         }
         return;
     }
-    group.attack = 0;
-    if (!group.detected || (active & ~group.mask) == 0) {
+    if (groupActive) {
+        group.release = 0;
+        return;
+    }
+    if ((active & ~group.mask) == 0) {
         return;
     }
     group.release += windowFill_;
@@ -93,6 +142,7 @@ void InputFormatDetector::updateGroup(Group& group, std::uint8_t active) {
     if (static_cast<double>(group.release) >= holdFrames) {
         group.detected = false;
         group.release = 0;
+        group.clearHistory();
     }
 }
 

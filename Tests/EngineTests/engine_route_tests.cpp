@@ -371,7 +371,8 @@ TEST_CASE("engine mode and detect hold survive a restart: passthrough stays, the
     REQUIRE(sf_engine_set_route_detect_hold(rig.engine, id, 42.0f) == SF_OK);
     formatEvent(rig, kIn);
     rig.advance(0.2);
-    rig.pump.run(20);
+    // A restart starts a new detector: 2 s of input (188 blocks) before it reports 5.1 again.
+    rig.pump.run(200);
     SfStats s = rig.stats(id);
     REQUIRE(s.restarts == 1);
     CHECK(s.state == SF_ROUTE_RUNNING);
