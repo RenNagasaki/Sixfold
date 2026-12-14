@@ -72,6 +72,11 @@ final class FakeEngine: RouteEngine {
         var lfeGainDb: Float
     }
 
+    struct Calibration: Equatable {
+        var trimDb: [Float]
+        var delayMs: [Float]
+    }
+
     private(set) var addCalls: [Added] = []
     private(set) var removeCalls: [RouteID] = []
     private(set) var routes: [RouteID: Added] = [:]
@@ -80,6 +85,7 @@ final class FakeEngine: RouteEngine {
     private(set) var outputStatsReads: [String] = []
     private(set) var bass: [String: Bass] = [:]
     private(set) var testTones: [String: OutputChannel] = [:]
+    private(set) var calibration: [String: Calibration] = [:]
     private(set) var inputMapCalls: [String] = []
     let log: CallLog?
     var addError: EngineError?
@@ -116,6 +122,7 @@ final class FakeEngine: RouteEngine {
         if onOutput.isEmpty {
             bass[outputUID] = Bass(smallSpeakers: config.smallSpeakers, crossoverHz: config.crossoverHz, lfeGainDb: config.lfeGainDb)
             testTones[outputUID] = nil
+            calibration[outputUID] = Calibration(trimDb: config.channelTrimDb, delayMs: config.channelDelayMs)
         }
         return id
     }
@@ -127,6 +134,7 @@ final class FakeEngine: RouteEngine {
         if !routes.values.contains(where: { $0.outputUID == removed.outputUID }) {
             bass[removed.outputUID] = nil
             testTones[removed.outputUID] = nil
+            calibration[removed.outputUID] = nil
         }
     }
 
@@ -166,6 +174,15 @@ final class FakeEngine: RouteEngine {
         setterCalls.append("tone \(outputUID) \(channel.map { String($0.rawValue) } ?? "off")")
         guard routes.values.contains(where: { $0.outputUID == outputUID }) else { throw .routeNotFound }
         testTones[outputUID] = channel
+    }
+
+    func setCalibration(outputUID: String, trimDb: [Float], delayMs: [Float]) throws(EngineError) {
+        setterCalls.append("calibration \(outputUID) \(trimDb) \(delayMs)")
+        guard trimDb.count == 6, delayMs.count == 6,
+              trimDb.allSatisfy({ (-12...12).contains($0) }), delayMs.allSatisfy({ (0...30).contains($0) })
+        else { throw .invalidArgument }
+        guard routes.values.contains(where: { $0.outputUID == outputUID }) else { throw .routeNotFound }
+        calibration[outputUID] = Calibration(trimDb: trimDb, delayMs: delayMs)
     }
 
     func routeStats(_ route: RouteID) throws(EngineError) -> RouteStats {

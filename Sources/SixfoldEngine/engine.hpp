@@ -49,6 +49,7 @@ public:
     int32_t setOutputBassManagement(const char* outputUid, std::uint32_t smallMask, float crossoverHz,
                                     float lfeGainDb);
     int32_t setOutputTestTone(const char* outputUid, int32_t channel);
+    int32_t setOutputCalibration(const char* outputUid, const float* trimDb, const float* delayMs);
     int32_t getRouteStats(SfRouteId route, SfStats& stats);
     int32_t getRouteMeters(SfRouteId route, SfMeters& meters);
     int32_t getOutputStats(const char* outputUid, SfOutputStats& stats);

@@ -16,6 +16,8 @@ inline constexpr double kMaxDriftCorrectionPpm = 2000.0;
 int32_t validateIntensity(float intensity);
 int32_t validateBassManagement(std::uint32_t smallMask, float crossoverHz, float lfeGainDb);
 int32_t validateTestTone(int32_t channel);
+// SF_OUTPUT_CHANNELS values each: trim -12..+12 dB, delay 0..30 ms; NaN and infinity rejected.
+int32_t validateCalibration(const float* trimDb, const float* delayMs);
 int32_t validateSafetyMs(float safetyMs);
 int32_t validateMode(int32_t mode);
 int32_t validateDetectHold(float seconds);

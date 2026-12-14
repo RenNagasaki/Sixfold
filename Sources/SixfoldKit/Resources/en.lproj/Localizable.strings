@@ -79,6 +79,10 @@
 "settings.testtone.hint" = "Test tones need a route on this output that is switched on.";
 "settings.limiter" = "Limiter";
 "settings.bassManagement" = "Bass management";
+"settings.calibration" = "Speaker calibration";
+"settings.calibration.level" = "Level";
+"settings.calibration.delay" = "Delay";
+"settings.calibration.reset" = "Reset calibration";
 "settings.routeOutput" = "Output";
 "settings.routeOutput.channels" = "%@: channels %@";
 "settings.routeOutput.edit" = "Edit output...";
@@ -136,6 +140,7 @@
 
 "format.hertz" = "%@ Hz";
 "format.ms" = "%@ ms";
+"format.unit.ms" = "ms";
 "format.ms.pair" = "%@ / %@ ms";
 "format.ppm" = "%@ ppm";
 "format.pair" = "%@ / %@";

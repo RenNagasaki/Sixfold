@@ -193,6 +193,60 @@ TEST_CASE("output mix meter reads the post-limiter peak") {
     CHECK(mix.limiterMaxReductionDb() >= expectedDb - 0.05);
 }
 
+TEST_CASE("output mix test tone passes through the speaker calibration before limiter and meter") {
+    const float trims[kChannels] = {0.0f, 0.0f, -6.0f, 0.0f, 0.0f, 0.0f};
+    const float delays[kChannels] = {0.0f, 0.0f, 2.0f, 0.0f, 0.0f, 0.0f};
+    OutputMix plain;
+    plain.prepare(kMixRate, 512);
+    plain.setTestTone(2);
+    OutputMix calibrated;
+    calibrated.prepare(kMixRate, 512);
+    calibrated.setTestTone(2);
+    calibrated.setCalibration(trims, delays);
+    const std::size_t lookahead = calibrated.lookaheadFrames();
+    MeterSnapshot snapshot;
+    calibrated.readMeter(snapshot);
+
+    const std::size_t length = 4800;
+    const MixRun plainRun = runMix(plain, {}, length);
+    const MixRun settle = runMix(calibrated, {}, length);
+    calibrated.readMeter(snapshot);
+    const MixRun window = runMix(calibrated, {}, length);
+    calibrated.readMeter(snapshot);
+    runMix(calibrated, {}, kBlock);
+    calibrated.readMeter(snapshot);
+
+    auto onset = [](const std::vector<float>& s) {
+        return static_cast<std::size_t>(std::find_if(s.begin(), s.end(), [](float v) { return v != 0.0f; }) -
+                                        s.begin());
+    };
+    CHECK(onset(plainRun.out[2]) == lookahead + 1);
+    CHECK(onset(settle.out[2]) == lookahead + 1 + 96);
+    CHECK(calibrated.maxCalibrationDelayFrames() == 96);
+    const double expectedRms = TestTone::kRms * 0.501187;
+    CHECK(std::fabs(rms(window.out[2], 0, length) / expectedRms - 1.0) <= 0.01);
+    bool othersZero = true;
+    for (std::size_t c = 0; c < kChannels; ++c) {
+        if (c != 2) {
+            othersZero = othersZero && std::all_of(settle.out[c].begin(), settle.out[c].end(),
+                                                   [](float v) { return v == 0.0f; }) &&
+                         std::all_of(window.out[c].begin(), window.out[c].end(), [](float v) { return v == 0.0f; });
+        }
+    }
+    CHECK(othersZero);
+    CHECK(snapshot.frames == length);
+    CHECK(std::fabs(static_cast<double>(snapshot.rms[2]) / 0.0501 - 1.0) <= 0.01);
+    for (std::size_t c = 0; c < kChannels; ++c) {
+        if (c != 2) {
+            CAPTURE(c);
+            CHECK(snapshot.rms[c] == 0.0f);
+            CHECK(snapshot.peak[c] == 0.0f);
+        }
+    }
+    CHECK(calibrated.limiterEngagements() == 0);
+    CHECK(window.allocations == 0);
+}
+
 TEST_CASE("output mix tone fade-out request silences the tone after 20 ms") {
     OutputMix mix;
     mix.prepare(kMixRate, 512);

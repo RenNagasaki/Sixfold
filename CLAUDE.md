@@ -79,7 +79,8 @@ Recipes (change type -> artifact chain):
   (`Sources/SixfoldApp/Editors.swift`) + strings.
 - New engine parameter: per route append to `SfRouteConfig` + `sf_engine_set_route_*`, per output
   `sf_engine_set_output_*` (`sixfold_engine.h`) -> `validation.cpp` -> `engine.cpp` (store it in the route record
-  or bus so every restart re-applies it) / `c_api.cpp` -> `Tests/EngineTests` -> Kit `RouteTypes`/`RouteEngine` ->
+  or bus so every restart re-applies it; per-output DSP: field on `OutputBus`, set on the new `OutputMix` in
+  `startBus` before the swap, forward through an `OutputMix` setter) / `c_api.cpp` -> `Tests/EngineTests` -> Kit `RouteTypes`/`RouteEngine` ->
   `SixfoldSettings` (`RoutePreferences` / `OutputPreferences`) -> `RoutesController` -> `SettingsWindowModel` +
   settings window editor (`Sources/SixfoldApp`) + `Localizable.strings` (en, de) -> Kit tests.
 - New stat: append to `SfStats` (per route; a counter also needs its restart base in `engine.cpp` `Counters`) or

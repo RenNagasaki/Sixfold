@@ -21,8 +21,8 @@ Root: [CLAUDE.md](../../CLAUDE.md). C API (calls, errors, states, stats, validat
   unlinked and swaps it in under the registry lock; the old one is freed afterwards on the control queue.
 - Joining a running bus primes and fades in without touching the other slots. Removing a route: `requestStop`, wait
   for silence (real time, <= 100 ms), clear the slot, quiesce, stop and destroy its input IOProc, free. Removing the
-  last route also fades the bus tone out and waits until the bus rendered L more frames (limiter tail), bounded by
-  200 ms in total, then stops and destroys the output IOProc. A bus runs while its output device is usable, even
+  last route also fades the bus tone out and waits until the bus rendered L + `maxCalibrationDelayFrames()` more frames
+  (limiter and calibration delay tail), bounded by 200 ms in total, then stops and destroys the output IOProc. A bus runs while its output device is usable, even
   when all its routes wait.
 
 ## Threads, queues and locks
@@ -68,7 +68,8 @@ Root: [CLAUDE.md](../../CLAUDE.md). C API (calls, errors, states, stats, validat
   re-armed after each pass). Every attempt resolves the UID again (`deviceForUID`), so a reused AudioObjectID with
   another UID is never started. No back-off. A device in debounce is skipped by the retry.
 - Every start re-applies the last accepted values: intensity, mode, hold per route (stored in the route's config),
-  bass management of the bus on every route, the bus test tone on the new `OutputMix`. Counters: `Route::prepare`
+  bass management of the bus on every route, the bus test tone and speaker calibration (`OutputBus` trim/delay,
+  set right after the tone in `startBus`, before the swap) on the new `OutputMix`. Counters: `Route::prepare`
   zeroes the route counters, so the record keeps a base per route id (added up at every swap) and `get_route_stats`
   reports base + live. A restart = successful start after an interruption.
 - Input map rebuild (`set_route_input_map` on an active route, `rebuildRoute`): `detachRoute` (the fade and unlink

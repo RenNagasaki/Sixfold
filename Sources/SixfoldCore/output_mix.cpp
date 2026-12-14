@@ -6,6 +6,8 @@
 
 namespace sixfold {
 
+static_assert(ChannelCalibration::kChannels == OutputMix::kChannels);
+
 void OutputMix::prepare(double outputRate, std::size_t maxBlockFrames) {
     assert(outputRate > 0.0 && maxBlockFrames > 0);
     rate_ = outputRate;
@@ -15,6 +17,7 @@ void OutputMix::prepare(double outputRate, std::size_t maxBlockFrames) {
         channels_[c] = sum_.data() + c * maxBlock_;
     }
     tone_.prepare(outputRate);
+    calibration_.prepare(outputRate, maxBlock_);
     limiter_.prepare(outputRate, maxBlock_, kChannels);
     lookahead_ = limiter_.lookaheadFrames();
     toneChannel_.store(TestTone::kOff, std::memory_order_relaxed);
@@ -56,6 +59,7 @@ void OutputMix::finish(float* const* out6, std::size_t frames) {
         silentVersion_.store(version, std::memory_order_release);
     }
 
+    calibration_.process(channels_, frames);
     limiter_.process(channels_, frames);
     meter_.process(channels_, frames);
     for (std::size_t c = 0; c < kChannels; ++c) {
@@ -76,6 +80,10 @@ void OutputMix::setTestTone(int channel) {
 void OutputMix::requestToneFadeOut() {
     toneFadeOut_.store(true, std::memory_order_relaxed);
     toneVersion_.fetch_add(1, std::memory_order_release);
+}
+
+void OutputMix::setCalibration(const float trimDb[kChannels], const float delayMs[kChannels]) {
+    calibration_.set(trimDb, delayMs);
 }
 
 bool OutputMix::isToneSilent() const {

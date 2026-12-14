@@ -15,6 +15,7 @@ using sixfold::engine::DeviceDescription;
 using sixfold::engine::float32Stream;
 using sixfold::engine::StreamDescription;
 using sixfold::engine::validateBassManagement;
+using sixfold::engine::validateCalibration;
 using sixfold::engine::validateDetectHold;
 using sixfold::engine::validateIntensity;
 using sixfold::engine::validateMode;
@@ -95,6 +96,48 @@ TEST_CASE("bass management ranges: mask of six channels, crossover 40..200, LFE 
     f.config.crossover_hz = 80.0f;
     f.config.lfe_gain_db = 11.0f;
     CHECK(f.validate() == SF_ERR_INVALID_ARGUMENT);
+}
+
+TEST_CASE("calibration ranges: trim -12..+12 dB, delay 0..30 ms per channel, NaN and infinity rejected") {
+    const float inf = std::numeric_limits<float>::infinity();
+    float trim[SF_OUTPUT_CHANNELS] = {-12.0f, 12.0f, 0.0f, -12.0f, 12.0f, 0.5f};
+    float delay[SF_OUTPUT_CHANNELS] = {0.0f, 30.0f, 0.0f, 30.0f, 0.0f, 29.9f};
+    CHECK(validateCalibration(trim, delay) == SF_OK);
+    for (int c = 0; c < SF_OUTPUT_CHANNELS; ++c) {
+        CAPTURE(c);
+        for (float bad : {-12.01f, 12.01f, kNaN, inf, -inf}) {
+            CAPTURE(bad);
+            const float kept = trim[c];
+            trim[c] = bad;
+            CHECK(validateCalibration(trim, delay) == SF_ERR_INVALID_ARGUMENT);
+            trim[c] = kept;
+        }
+        for (float bad : {-0.01f, 30.01f, kNaN, inf}) {
+            CAPTURE(bad);
+            const float kept = delay[c];
+            delay[c] = bad;
+            CHECK(validateCalibration(trim, delay) == SF_ERR_INVALID_ARGUMENT);
+            delay[c] = kept;
+        }
+    }
+
+    Fixture f;
+    f.config.output_trim_db[0] = -12.0f;
+    f.config.output_trim_db[5] = 12.0f;
+    f.config.output_delay_ms[2] = 30.0f;
+    CHECK(validateRouteConfig(&f.config) == SF_OK);
+    f.config.output_trim_db[5] = 12.01f;
+    CHECK(validateRouteConfig(&f.config) == SF_ERR_INVALID_ARGUMENT);
+    f.config.output_trim_db[5] = 12.0f;
+    f.config.output_trim_db[0] = -12.01f;
+    CHECK(validateRouteConfig(&f.config) == SF_ERR_INVALID_ARGUMENT);
+    f.config.output_trim_db[0] = -12.0f;
+    f.config.output_delay_ms[2] = 30.01f;
+    CHECK(validateRouteConfig(&f.config) == SF_ERR_INVALID_ARGUMENT);
+    f.config.output_delay_ms[2] = -0.01f;
+    CHECK(validateRouteConfig(&f.config) == SF_ERR_INVALID_ARGUMENT);
+    f.config.output_delay_ms[2] = kNaN;
+    CHECK(validateRouteConfig(&f.config) == SF_ERR_INVALID_ARGUMENT);
 }
 
 TEST_CASE("safety range 0..20 ms") {
@@ -332,7 +375,7 @@ TEST_CASE("precedence: a parameter range error wins over everything device relat
     CHECK(f.validate() == SF_ERR_INVALID_ARGUMENT);
 }
 
-TEST_CASE("sf_route_config_default leaves the extra roles unwired, mode auto and a 10 s hold") {
+TEST_CASE("sf_route_config_default leaves the extra roles unwired, mode auto, a 10 s hold and no calibration") {
     SfRouteConfig config;
     std::memset(&config, 0x5a, sizeof(config));
     sf_route_config_default(&config);
@@ -343,6 +386,10 @@ TEST_CASE("sf_route_config_default leaves the extra roles unwired, mode auto and
     CHECK(config.detect_hold_sec == 10.0f);
     CHECK(config.input_left == 0);
     CHECK(config.input_right == 1);
+    for (int c = 0; c < SF_OUTPUT_CHANNELS; ++c) {
+        CHECK(config.output_trim_db[c] == 0.0f);
+        CHECK(config.output_delay_ms[c] == 0.0f);
+    }
 }
 
 TEST_CASE("mode range 0..2") {

@@ -7,7 +7,9 @@ Root: [CLAUDE.md](../../CLAUDE.md).
   allowed) + last known device names), `RoutePreferences` per route key (input map, nil = default map on demand;
   mode; detect hold clamped 5..60, default auto/10 s; intensity 0..1; `appOutput` `.muteWhileRouted` (default) /
   `.keepPlaying`, decoded only when present so older `settings.v3` JSON loads unchanged), `OutputPreferences` per output UID (output
-  map, small speakers, crossover 40..200, LFE gain -20..+10). Preferences outlive their route (remove and re-add
+  map, small speakers, crossover 40..200, LFE gain -20..+10, M4 speaker calibration `channelTrimDb` -12..+12 step 0.5 and
+  `channelDelayMs` 0..30 step 0.1, six each; only its init normalizes (wrong count -> zeros, non-finite -> 0, round
+  then clamp), so setters rebuild through the init; in the explicit `CodingKeys`, decoded only when present). Preferences outlive their route (remove and re-add
   keeps them). `addRoute` rejects a duplicate key and a ninth route per output UID; `replaceRoute` keeps the old
   preferences unless the new key has its own, without the input map when the input changed (also between a device
   and an app source). `RouteDefinition.enabled` = the persisted on/off toggle (decoded only when present, so older
@@ -56,7 +58,9 @@ Root: [CLAUDE.md](../../CLAUDE.md).
   carries the route preferences and the output's bass settings. Triggers (`startWaitingRoutes`): end of `start()`,
   `observeCatalogChanges` (once after subscribing and per list), probe leaving `.pending` (`noteProbeState`), end of
   the shared request; no timer. Tests wait with `awaitPendingStarts()`. Live
-  setters go by route id or output UID; test tone only while a route on the output runs. Device, source and
+  setters go by route id or output UID; test tone only while a route on the output runs. Calibration
+  (`setChannelTrim`/`setChannelDelay`/`resetCalibration`) is editable any time like bass management: persisted, sent
+  as all six values when `isOutputActive`; the add config carries it. Device, source and
   input-map edits only while the route is off (exception: tap rebuilds change an app route's map live, the user
   cannot edit it); output-map edits only while no route on that output runs (waiting routes do not block).
   `.microphoneDenied` shows only while a running route is a device route. The controller never restarts routes: the engine
@@ -102,7 +106,9 @@ Kit log: `os` `Logger` subsystem `dev.sixfold.kit`, category `taps` (failed tap 
   bundle URL or `AppLocator` (`NSWorkspace.urlForApplication`, generic icon when not found), tapped device summary
   ("UMC 1820: 8 channels"), no input map editor for app routes, the M2 editors (input map, output map, mode, hold, intensity, bass
   management, test tones), meter rows, counters incl. restarts, last interruption, limiter engagements, max
-  reduction, lookahead. Output map, bass management and test tones live on the output page; the route page
+  reduction, lookahead. Output map, bass management, speaker calibration (`CalibrationRow`s, `CalibrationEditor`: Level stepper
+  0.5 dB, Delay field + stepper 0.1 ms, "Reset calibration" disabled while all 0) and test tones live on the output
+  page; the route page
   shows `routeOutputSummary` ("USB Interface: channels 3-8") and `selectRouteOutput()` jumps there. The
   bass-management note shows while a running route on the output passes through.
 - App (`Sources/SixfoldApp`): `MenuBarExtra` (`MenuContentView`: route rows, "Settings...", soak log, "Open at

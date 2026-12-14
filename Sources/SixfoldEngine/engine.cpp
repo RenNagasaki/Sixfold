@@ -269,6 +269,8 @@ struct Engine::OutputBus {
     float crossoverHz = 80.0f;
     float lfeGainDb = 0.0f;
     int32_t tone = -1;
+    std::array<float, SF_OUTPUT_CHANNELS> trimDb{};
+    std::array<float, SF_OUTPUT_CHANNELS> delayMs{};
 
     // Control queue; changed under the registry lock.
     std::vector<RouteRecord*> routes;
@@ -689,6 +691,7 @@ void Engine::startBus(OutputBus& bus) {
     auto mix = std::make_unique<OutputMix>();
     mix->prepare(device->nominalRate, chunk);
     mix->setTestTone(bus.tone);
+    mix->setCalibration(bus.trimDb.data(), bus.delayMs.data());
     const std::optional<IOProcHandle> proc = backend_->createIOProc(device->id, &Engine::onOutputCycle, &bus);
     if (!proc) {
         fail(SF_ROUTE_WAITING_DEVICE, SF_ERR_DEVICE_START_FAILED);
@@ -1083,16 +1086,17 @@ void Engine::fadeOutAndDetach(const std::vector<RouteRecord*>& routes, const std
     while (!silent() && before(deadline)) {
         pause();
     }
-    // The limiter delays by its lookahead: let it render that many frames of silence.
-    std::vector<std::uint64_t> rendered;
+    // The calibration delay and the limiter lookahead hold the end of the program: render that many silent frames.
+    std::vector<std::uint64_t> flushedAt;
     for (OutputBus* bus : endingBuses) {
-        rendered.push_back(bus->active ? bus->mix->renderedFrames() : 0);
+        flushedAt.push_back(bus->active ? bus->mix->renderedFrames() + bus->mix->lookaheadFrames() +
+                                              bus->mix->maxCalibrationDelayFrames()
+                                        : 0);
     }
     auto flushed = [&] {
         for (std::size_t i = 0; i < endingBuses.size(); ++i) {
             OutputBus& bus = *endingBuses[i];
-            if (bus.active && outputRunning(bus) &&
-                bus.mix->renderedFrames() < rendered[i] + bus.mix->lookaheadFrames()) {
+            if (bus.active && outputRunning(bus) && bus.mix->renderedFrames() < flushedAt[i]) {
                 return false;
             }
         }
@@ -1182,6 +1186,8 @@ int32_t Engine::addRouteOnControl(const SfRouteConfig& config, const std::string
         newBus->smallMask = config.small_mask;
         newBus->crossoverHz = config.crossover_hz;
         newBus->lfeGainDb = config.lfe_gain_db;
+        std::copy(std::begin(config.output_trim_db), std::end(config.output_trim_db), newBus->trimDb.begin());
+        std::copy(std::begin(config.output_delay_ms), std::end(config.output_delay_ms), newBus->delayMs.begin());
         bus = newBus.get();
     }
     auto record = std::make_unique<RouteRecord>();
@@ -1373,6 +1379,27 @@ int32_t Engine::setOutputTestTone(const char* outputUid, int32_t channel) {
         bus.tone = channel;
         if (bus.mix) {
             bus.mix->setTestTone(channel);
+        }
+        return SF_OK;
+    });
+}
+
+int32_t Engine::setOutputCalibration(const char* outputUid, const float* trimDb, const float* delayMs) {
+    if (outputUid == nullptr || trimDb == nullptr || delayMs == nullptr ||
+        validateCalibration(trimDb, delayMs) != SF_OK) {
+        return SF_ERR_INVALID_ARGUMENT;
+    }
+    const std::string uid(outputUid);
+    return onControl([&] {
+        auto it = buses_.find(uid);
+        if (it == buses_.end()) {
+            return SF_ERR_ROUTE_NOT_FOUND;
+        }
+        OutputBus& bus = *it->second;
+        std::copy(trimDb, trimDb + SF_OUTPUT_CHANNELS, bus.trimDb.begin());
+        std::copy(delayMs, delayMs + SF_OUTPUT_CHANNELS, bus.delayMs.begin());
+        if (bus.mix) {
+            bus.mix->setCalibration(trimDb, delayMs);
         }
         return SF_OK;
     });

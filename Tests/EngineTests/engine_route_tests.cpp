@@ -8,6 +8,7 @@
 #include <cmath>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace sixfold::engine;
@@ -670,14 +671,21 @@ TEST_CASE("engine events arriving during remove_route and during a restart never
     CHECK(rig.fake.listenerCount() == 0);
 }
 
-TEST_CASE("engine input and output cycles with three routes on a bus do not allocate") {
+TEST_CASE("engine input and output cycles with three routes on a bus and calibration changes do not allocate") {
     Rig rig(threeInputs());
     rig.pump.setSignal(twoSines());
     for (const std::string& uid : {kInUid, kIn2Uid, kIn3Uid}) {
         rig.addRunning(rig.config(), uid);
     }
     REQUIRE(sf_engine_set_output_test_tone(rig.engine, kOutUid.c_str(), 3) == SF_OK);
+    float trim[SF_OUTPUT_CHANNELS] = {-3.0f, 2.0f, 0.0f, -12.0f, 6.0f, 12.0f};
+    float delay[SF_OUTPUT_CHANNELS] = {30.0f, 0.0f, 12.5f, 4.0f, 0.1f, 20.0f};
+    REQUIRE(sf_engine_set_output_calibration(rig.engine, kOutUid.c_str(), trim, delay) == SF_OK);
     rig.pump.run(5);
+    // A second change right before the measured cycles runs trim ramps and delay crossfades inside them.
+    std::swap(delay[0], delay[1]);
+    trim[3] = 0.0f;
+    REQUIRE(sf_engine_set_output_calibration(rig.engine, kOutUid.c_str(), trim, delay) == SF_OK);
     std::vector<IOProcHandle> inputs;
     for (DeviceId id : {kIn, kIn2, kIn3}) {
         inputs.push_back(rig.inputProcs(id).at(0));

@@ -606,6 +606,8 @@ public final class RoutesController {
         config.smallSpeakers = output.smallSpeakers
         config.crossoverHz = output.crossoverHz
         config.lfeGainDb = output.lfeGainDb
+        config.channelTrimDb = output.channelTrimDb
+        config.channelDelayMs = output.channelDelayMs
         let inputUID = key.appBundleID.map { TapAggregateUID.route(bundleID: $0, outputUID: key.outputUID) } ?? key.inputUID
         let id: RouteID
         do {
@@ -793,6 +795,43 @@ public final class RoutesController {
         guard isOutputActive(uid) else { return }
         if performGeneral({ () throws(EngineError) in try engine.setTestTone(outputUID: uid, channel) }) {
             testTones[uid] = channel
+        }
+    }
+
+    /// Editable at any time like bass management; applied live while a route on the output runs.
+    public func setChannelTrim(_ db: Float, channel: OutputChannel, for uid: String) {
+        updateCalibration(uid) { trim, _ in trim[channel.rawValue] = db }
+    }
+
+    public func setChannelDelay(_ ms: Float, channel: OutputChannel, for uid: String) {
+        updateCalibration(uid) { _, delay in delay[channel.rawValue] = ms }
+    }
+
+    public func resetCalibration(for uid: String) {
+        updateCalibration(uid) { trim, delay in
+            trim = OutputPreferences.zeroCalibration
+            delay = OutputPreferences.zeroCalibration
+        }
+    }
+
+    private func updateCalibration(_ uid: String, _ change: (inout [Float], inout [Float]) -> Void) {
+        updateOutputPreferences(uid) { preferences in
+            var trim = preferences.channelTrimDb
+            var delay = preferences.channelDelayMs
+            change(&trim, &delay)
+            preferences = OutputPreferences(
+                outputMap: preferences.outputMap,
+                smallSpeakers: preferences.smallSpeakers,
+                crossoverHz: preferences.crossoverHz,
+                lfeGainDb: preferences.lfeGainDb,
+                channelTrimDb: trim,
+                channelDelayMs: delay
+            )
+        }
+        guard isOutputActive(uid) else { return }
+        let output = outputPreferences(for: uid)
+        performGeneral { () throws(EngineError) in
+            try engine.setCalibration(outputUID: uid, trimDb: output.channelTrimDb, delayMs: output.channelDelayMs)
         }
     }
 

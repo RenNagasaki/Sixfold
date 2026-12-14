@@ -23,6 +23,24 @@ import Testing
         }
     }
 
+    @Test func calibrationReachesTheEngineThroughTheCArrays() throws {
+        let engine = CoreRouteEngine()
+        let zeros: [Float] = [0, 0, 0, 0, 0, 0]
+        #expect(throws: EngineError.routeNotFound) {
+            try engine.setCalibration(outputUID: "sixfold.test.absent.out", trimDb: zeros, delayMs: zeros)
+        }
+        _ = try engine.addRoute(.defaults, inputUID: "sixfold.test.absent.in", outputUID: "sixfold.test.absent.out")
+
+        try engine.setCalibration(outputUID: "sixfold.test.absent.out", trimDb: [12, -12, 0, 1.5, 0, 0], delayMs: [0, 30, 0, 0, 0, 2.5])
+
+        #expect(throws: EngineError.invalidArgument) {
+            try engine.setCalibration(outputUID: "sixfold.test.absent.out", trimDb: [0, 0, 0, 0, 0, 12.5], delayMs: zeros)
+        }
+        #expect(throws: EngineError.invalidArgument) {
+            try engine.setCalibration(outputUID: "sixfold.test.absent.out", trimDb: zeros, delayMs: [0, 0, 0, 0, 0, 30.5])
+        }
+    }
+
     @Test func aRouteToUnknownDevicesWaitsUntilItIsRemoved() throws {
         let engine = CoreRouteEngine()
         let first = try engine.addRoute(.defaults, inputUID: "sixfold.test.absent.in", outputUID: "sixfold.test.absent.out")

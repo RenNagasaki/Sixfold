@@ -28,6 +28,18 @@ public struct SidebarItem: Identifiable, Equatable, Sendable {
     public let isActive: Bool
 }
 
+/// One output channel of the speaker calibration editor, in `OutputChannel` order.
+public struct CalibrationRow: Identifiable, Equatable, Sendable {
+    public let id: OutputChannel
+    public let label: String
+    public let trimDb: Float
+    public let delayMs: Float
+    public let trimText: String
+    public let delayText: String
+    public let trimAccessibilityLabel: String
+    public let delayAccessibilityLabel: String
+}
+
 /// The settings window: General page (autostart), route and output list, the selected route's or output's editors,
 /// meters and counters.
 /// Route properties describe the selected route, output properties the selected output (neutral values without).
@@ -695,6 +707,43 @@ public final class SettingsWindowModel {
     public func setTestTone(_ channel: OutputChannel?) {
         guard let uid = selectedOutputUID else { return }
         controller.setTestTone(channel, for: uid)
+    }
+
+    public var calibrationRows: [CalibrationRow] {
+        let output = selectedOutputUID.map { controller.outputPreferences(for: $0) } ?? OutputPreferences.defaults
+        return OutputChannel.allCases.map { channel in
+            let trim = output.channelTrimDb[channel.rawValue]
+            let delay = output.channelDelayMs[channel.rawValue]
+            return CalibrationRow(
+                id: channel,
+                label: text.shortName(channel),
+                trimDb: trim,
+                delayMs: delay,
+                trimText: text.trimText(trim),
+                delayText: text.delayText(delay),
+                trimAccessibilityLabel: text.calibrationLevelLabel(channel),
+                delayAccessibilityLabel: text.calibrationDelayLabel(channel)
+            )
+        }
+    }
+
+    public var canResetCalibration: Bool {
+        calibrationRows.contains { $0.trimDb != 0 || $0.delayMs != 0 }
+    }
+
+    public func setChannelTrim(_ db: Float, channel: OutputChannel) {
+        guard let uid = selectedOutputUID else { return }
+        controller.setChannelTrim(db, channel: channel, for: uid)
+    }
+
+    public func setChannelDelay(_ ms: Float, channel: OutputChannel) {
+        guard let uid = selectedOutputUID else { return }
+        controller.setChannelDelay(ms, channel: channel, for: uid)
+    }
+
+    public func resetCalibration() {
+        guard let uid = selectedOutputUID else { return }
+        controller.resetCalibration(for: uid)
     }
 
     /// Post-limiter levels of the selected output.

@@ -93,6 +93,10 @@ public enum L10nKey: String, CaseIterable, Sendable {
     case settingsTestToneHint = "settings.testtone.hint"
     case settingsLimiter = "settings.limiter"
     case settingsBassManagement = "settings.bassManagement"
+    case settingsCalibration = "settings.calibration"
+    case calibrationLevel = "settings.calibration.level"
+    case calibrationDelay = "settings.calibration.delay"
+    case calibrationReset = "settings.calibration.reset"
     case settingsRouteOutput = "settings.routeOutput"
     case settingsRouteOutputChannels = "settings.routeOutput.channels"
     case settingsRouteOutputEdit = "settings.routeOutput.edit"
@@ -170,6 +174,7 @@ public enum L10nKey: String, CaseIterable, Sendable {
 
     case formatHertz = "format.hertz"
     case formatMilliseconds = "format.ms"
+    case unitMilliseconds = "format.unit.ms"
     case formatMillisecondsPair = "format.ms.pair"
     case formatPpm = "format.ppm"
     case formatPair = "format.pair"

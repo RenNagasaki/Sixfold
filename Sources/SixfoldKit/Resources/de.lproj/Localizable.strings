@@ -79,6 +79,10 @@
 "settings.testtone.hint" = "Testt\U00F6ne brauchen eine eingeschaltete Route auf diesem Ausgang.";
 "settings.limiter" = "Limiter";
 "settings.bassManagement" = "Bassmanagement";
+"settings.calibration" = "Lautsprecher-Kalibrierung";
+"settings.calibration.level" = "Pegel";
+"settings.calibration.delay" = "Verz\U00F6gerung";
+"settings.calibration.reset" = "Kalibrierung zur\U00FCcksetzen";
 "settings.routeOutput" = "Ausgang";
 "settings.routeOutput.channels" = "%@: Kan\U00E4le %@";
 "settings.routeOutput.edit" = "Ausgang bearbeiten ...";
@@ -136,6 +140,7 @@
 
 "format.hertz" = "%@ Hz";
 "format.ms" = "%@ ms";
+"format.unit.ms" = "ms";
 "format.ms.pair" = "%@ / %@ ms";
 "format.ppm" = "%@ ppm";
 "format.pair" = "%@ / %@";

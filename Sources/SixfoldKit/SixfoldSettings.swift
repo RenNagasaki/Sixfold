@@ -136,13 +136,25 @@ public struct OutputPreferences: Equatable, Codable, Sendable {
     public var smallSpeakers: SpeakerMask
     public var crossoverHz: Float
     public var lfeGainDb: Float
+    /// Speaker calibration per output channel in `OutputChannel` order; normalized only by `init`.
+    public var channelTrimDb: [Float]
+    public var channelDelayMs: [Float]
 
-    public init(outputMap: OutputChannelMap, smallSpeakers: SpeakerMask, crossoverHz: Float, lfeGainDb: Float) {
+    public init(
+        outputMap: OutputChannelMap,
+        smallSpeakers: SpeakerMask,
+        crossoverHz: Float,
+        lfeGainDb: Float,
+        channelTrimDb: [Float] = OutputPreferences.zeroCalibration,
+        channelDelayMs: [Float] = OutputPreferences.zeroCalibration
+    ) {
         let fallback = RouteConfig.defaults
         self.outputMap = outputMap
         self.smallSpeakers = smallSpeakers.intersection(.all)
         self.crossoverHz = crossoverHz.isFinite ? crossoverHz.clamped(to: Self.crossoverRange) : fallback.crossoverHz
         self.lfeGainDb = lfeGainDb.isFinite ? lfeGainDb.clamped(to: Self.lfeGainRange) : fallback.lfeGainDb
+        self.channelTrimDb = Self.normalized(channelTrimDb, stepsPerUnit: 2, range: Self.trimRange)
+        self.channelDelayMs = Self.normalized(channelDelayMs, stepsPerUnit: 10, range: Self.delayRange)
     }
 
     public static var defaults: OutputPreferences {
@@ -157,9 +169,24 @@ public struct OutputPreferences: Equatable, Codable, Sendable {
 
     public static let crossoverRange: ClosedRange<Float> = 40...200
     public static let lfeGainRange: ClosedRange<Float> = -20...10
+    public static let trimRange: ClosedRange<Float> = -12...12
+    public static let delayRange: ClosedRange<Float> = 0...30
+    public static let trimStep: Float = 0.5
+    public static let delayStep: Float = 0.1
+    public static let zeroCalibration = Array(repeating: Float(0), count: OutputChannel.allCases.count)
+
+    /// Rounds before clamping, so a stored value is the nearest Float to its decimal step and stays in the engine range.
+    private static func normalized(_ values: [Float], stepsPerUnit: Float, range: ClosedRange<Float>) -> [Float] {
+        guard values.count == zeroCalibration.count else { return zeroCalibration }
+        return values.map { value in
+            guard value.isFinite else { return 0 }
+            // Adding 0 turns -0 into +0, so -0.2 dB is stored and shown as 0.
+            return ((value * stepsPerUnit).rounded() / stepsPerUnit).clamped(to: range) + 0
+        }
+    }
 
     private enum CodingKeys: String, CodingKey {
-        case outputMap, smallSpeakers, crossoverHz, lfeGainDb
+        case outputMap, smallSpeakers, crossoverHz, lfeGainDb, channelTrimDb, channelDelayMs
     }
 
     public init(from decoder: Decoder) throws {
@@ -168,7 +195,9 @@ public struct OutputPreferences: Equatable, Codable, Sendable {
             outputMap: try container.decode(OutputChannelMap.self, forKey: .outputMap),
             smallSpeakers: try container.decode(SpeakerMask.self, forKey: .smallSpeakers),
             crossoverHz: try container.decode(Float.self, forKey: .crossoverHz),
-            lfeGainDb: try container.decode(Float.self, forKey: .lfeGainDb)
+            lfeGainDb: try container.decode(Float.self, forKey: .lfeGainDb),
+            channelTrimDb: try container.decodeIfPresent([Float].self, forKey: .channelTrimDb) ?? Self.zeroCalibration,
+            channelDelayMs: try container.decodeIfPresent([Float].self, forKey: .channelDelayMs) ?? Self.zeroCalibration
         )
     }
 }

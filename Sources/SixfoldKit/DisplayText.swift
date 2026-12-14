@@ -348,6 +348,25 @@ public struct DisplayText: Sendable {
         l10n(.formatHertz, l10n.number(Double(hz), fractionDigits: 0))
     }
 
+    /// Zero without a sign, every other trim with one: "+1.5 dB", "-12.0 dB".
+    public func trimText(_ db: Float) -> String {
+        let value = Double(db)
+        let number = value == 0 ? l10n.number(0, fractionDigits: 1) : l10n.signedNumber(value, fractionDigits: 1)
+        return l10n(.formatDb, number)
+    }
+
+    public func delayText(_ ms: Float) -> String {
+        l10n(.formatMilliseconds, l10n.number(Double(ms), fractionDigits: 1))
+    }
+
+    public func calibrationLevelLabel(_ channel: OutputChannel) -> String {
+        l10n(.formatLabeled, l10n(.calibrationLevel), longName(channel))
+    }
+
+    public func calibrationDelayLabel(_ channel: OutputChannel) -> String {
+        l10n(.formatLabeled, l10n(.calibrationDelay), longName(channel))
+    }
+
     public func secondsText(_ seconds: Float) -> String {
         l10n(.formatSeconds, l10n.number(Double(seconds), fractionDigits: 0))
     }

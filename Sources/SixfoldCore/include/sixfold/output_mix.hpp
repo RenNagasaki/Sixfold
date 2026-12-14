@@ -1,5 +1,6 @@
 #pragma once
 
+#include "sixfold/channel_calibration.hpp"
 #include "sixfold/meter.hpp"
 #include "sixfold/peak_limiter.hpp"
 #include "sixfold/test_tone.hpp"
@@ -12,7 +13,7 @@
 namespace sixfold {
 
 // The bus of one output device: unity sum of the routes' 6-channel blocks, test tone (replaces the summed
-// program), linked peak limiter, post-limiter output meter.
+// program), speaker calibration (trim and delay per channel), linked peak limiter, post-limiter output meter.
 // Threads: prepare on the control thread before the object is linked; begin/add/finish on the output audio
 // thread (no allocation, lock, log or OS call); the control setters and readers on one control thread.
 class OutputMix {
@@ -23,7 +24,8 @@ public:
     OutputMix(const OutputMix&) = delete;
     OutputMix& operator=(const OutputMix&) = delete;
 
-    // Resets tone, limiter and counters; the meter keeps its window (a restart builds a new object).
+    // Resets tone, limiter and counters; the meter keeps its window and the calibration its values, applied without
+    // ramp by the first finish (a restart builds a new object).
     void prepare(double outputRate, std::size_t maxBlockFrames);
     double outputRate() const { return rate_; }
     std::size_t maxBlockFrames() const { return maxBlock_; }
@@ -37,6 +39,10 @@ public:
     void setTestTone(int channel);
     int testTone() const { return toneChannel_.load(std::memory_order_relaxed); }
     void requestToneFadeOut();
+    // Clamped to the ChannelCalibration ranges; applies live (gain smoothing, delay crossfade).
+    void setCalibration(const float trimDb[kChannels], const float delayMs[kChannels]);
+    // Largest calibration delay still in use in frames, as of the last finish.
+    std::size_t maxCalibrationDelayFrames() const { return calibration_.maxDelayFrames(); }
     // True once a finish after the last tone change rendered no tone and none is requested.
     bool isToneSilent() const;
     // Exactly one reader thread. Returns the window that ended at the previous call (one read behind).
@@ -56,6 +62,7 @@ private:
     float* channels_[kChannels] = {};
 
     TestTone tone_;
+    ChannelCalibration calibration_;
     PeakLimiter limiter_;
     Meter meter_{kChannels};
 

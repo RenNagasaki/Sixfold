@@ -115,6 +115,12 @@ int32_t sf_engine_set_output_test_tone(SixfoldEngine* engine, const char* output
     return engine == nullptr ? SF_ERR_INVALID_ARGUMENT : engine->engine.setOutputTestTone(output_uid, channel);
 }
 
+int32_t sf_engine_set_output_calibration(SixfoldEngine* engine, const char* output_uid,
+                                         const float trim_db[SF_OUTPUT_CHANNELS],
+                                         const float delay_ms[SF_OUTPUT_CHANNELS]) {
+    return engine == nullptr ? SF_ERR_INVALID_ARGUMENT : engine->engine.setOutputCalibration(output_uid, trim_db, delay_ms);
+}
+
 int32_t sf_engine_get_route_stats(SixfoldEngine* engine, SfRouteId route, SfStats* stats) {
     if (engine == nullptr || stats == nullptr) {
         return SF_ERR_INVALID_ARGUMENT;

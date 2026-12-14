@@ -211,6 +211,9 @@ public struct RouteConfig: Equatable, Sendable {
     public var safetyMs: Float
     public var mode: RouteMode
     public var detectHoldSec: Float
+    /// Speaker calibration of the output bus; only the first route on an output sets it.
+    public var channelTrimDb: [Float]
+    public var channelDelayMs: [Float]
 
     public init(
         inputMap: InputChannelMap,
@@ -221,7 +224,9 @@ public struct RouteConfig: Equatable, Sendable {
         lfeGainDb: Float,
         safetyMs: Float,
         mode: RouteMode,
-        detectHoldSec: Float
+        detectHoldSec: Float,
+        channelTrimDb: [Float] = Array(repeating: 0, count: OutputChannel.allCases.count),
+        channelDelayMs: [Float] = Array(repeating: 0, count: OutputChannel.allCases.count)
     ) {
         self.inputMap = inputMap
         self.outputMap = outputMap
@@ -232,6 +237,8 @@ public struct RouteConfig: Equatable, Sendable {
         self.safetyMs = safetyMs
         self.mode = mode
         self.detectHoldSec = detectHoldSec
+        self.channelTrimDb = channelTrimDb
+        self.channelDelayMs = channelDelayMs
     }
 
     public static var defaults: RouteConfig {
@@ -244,6 +251,8 @@ public struct RouteConfig: Equatable, Sendable {
     public init(_ c: SfRouteConfig) {
         let map = c.output_map
         let e = c.input_extra
+        let trim = c.output_trim_db
+        let delay = c.output_delay_ms
         let extras = [e.0, e.1, e.2, e.3, e.4, e.5].map { $0 == SF_CHANNEL_NONE ? nil : $0 }
         self.init(
             inputMap: InputChannelMap(channels: [c.input_left, c.input_right] + extras)!,
@@ -254,12 +263,16 @@ public struct RouteConfig: Equatable, Sendable {
             lfeGainDb: c.lfe_gain_db,
             safetyMs: c.safety_ms,
             mode: RouteMode(rawValue: c.mode) ?? .auto,
-            detectHoldSec: c.detect_hold_sec
+            detectHoldSec: c.detect_hold_sec,
+            channelTrimDb: [trim.0, trim.1, trim.2, trim.3, trim.4, trim.5],
+            channelDelayMs: [delay.0, delay.1, delay.2, delay.3, delay.4, delay.5]
         )
     }
 
     public var cValue: SfRouteConfig {
         precondition(outputMap.count == Int(SF_OUTPUT_CHANNELS), "output map needs one entry per output channel")
+        precondition(channelTrimDb.count == Int(SF_OUTPUT_CHANNELS), "trim needs one entry per output channel")
+        precondition(channelDelayMs.count == Int(SF_OUTPUT_CHANNELS), "delay needs one entry per output channel")
         let extras = InputRole.extras.map { inputMap[$0] ?? SF_CHANNEL_NONE }
         var c = SfRouteConfig()
         c.input_left = inputMap.left
@@ -273,6 +286,10 @@ public struct RouteConfig: Equatable, Sendable {
         c.input_extra = (extras[0], extras[1], extras[2], extras[3], extras[4], extras[5])
         c.mode = mode.rawValue
         c.detect_hold_sec = detectHoldSec
+        let t = channelTrimDb
+        let d = channelDelayMs
+        c.output_trim_db = (t[0], t[1], t[2], t[3], t[4], t[5])
+        c.output_delay_ms = (d[0], d[1], d[2], d[3], d[4], d[5])
         return c
     }
 }

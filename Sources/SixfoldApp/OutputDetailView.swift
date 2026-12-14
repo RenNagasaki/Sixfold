@@ -27,6 +27,9 @@ struct OutputDetailView: View {
             Section(l10n(.settingsBassManagement)) {
                 BassManagementEditor(model: model)
             }
+            Section(l10n(.settingsCalibration)) {
+                CalibrationEditor(model: model)
+            }
             Section(l10n(.testTone)) {
                 TestToneEditor(model: model)
             }

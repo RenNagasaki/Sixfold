@@ -70,7 +70,8 @@ Root: [CLAUDE.md](../../CLAUDE.md).
   (`SF_MAX_ROUTES_PER_OUTPUT`). `prepare(outputRate, maxBlock)` on the control thread before the object is linked
   (resets tone, limiter and counters; a restart builds a new object). Output thread per cycle: `begin(frames)`
   zeroes the accumulator, `add(out6, frames)` sums one route's 6-channel block at unity gain, `finish(out6,
-  frames)` runs test tone (replaces the summed program), limiter, post-limiter meter and copies out.
+  frames)` runs test tone (replaces the summed program), speaker calibration, limiter, post-limiter meter and
+  copies out.
 - Control side: `setTestTone` (also cancels a fade-out request), `requestToneFadeOut` + `isToneSilent` (true once
   a `finish` after the last tone change rendered no tone), `readMeter` (single reader, one window behind like
   `Route::readMeters`), atomics `limiterEngagements`, `limiterMaxReductionDb`, `lookaheadFrames`/`lookaheadMs`,
@@ -83,6 +84,22 @@ Root: [CLAUDE.md](../../CLAUDE.md).
   and snaps to exactly 1.0 once 1 - g < 1e-6. While the gain is 1 the output is the bitwise delayed input.
   Engagement = gain leaving exactly 1; `maxReductionDb` since prepare/reset. Fixed buffers, no allocation.
 - A +6 dBFS burst gives 6.12 dB reduction and snaps back to 1 about 1.31 s after the last over-ceiling sample;
-  within 1 % of 1 after 500 ms. Below the ceiling the bus is the bitwise delayed sum.
+  within 1 % of 1 after 500 ms. Below the ceiling and with calibration at 0 the bus is the bitwise delayed sum.
 - Measured (core tests, one run): `OutputMix` plus 8 `Route::pull` at 32-frame blocks with the limiter engaged
   about 43 us mean, 170 us max (block 667 us).
+
+## Speaker calibration (M4)
+- `ChannelCalibration` (`channel_calibration.hpp`), one per `OutputMix`, between test tone and limiter (so the
+  tone follows it): per channel trim -12..+12 dB (gain 10^(dB/20) through `SmoothedValue`) and delay 0..30 ms
+  (lround(ms * rate / 1000) frames). Setters clamp and treat NaN/inf as 0; values sampled once per `process` at its
+  first frame. `prepare` keeps the stored values and the first `process` after it applies them without ramp or
+  crossfade (so a restarted bus starts calibrated). Delay line per channel `ceil(30 ms * rate) + maxBlock` frames,
+  written every block, also on the identity path.
+- Delay change: compared in frames with the target tap; equal -> nothing. Otherwise a 20 ms raised-cosine crossfade
+  from the source tap to the new target tap; a change during a crossfade becomes the pending tap and starts the next
+  crossfade at the exact frame the running one ends (latest wins; a pending value equal to the running target
+  clears it). Settled gain 1 + target 0 + no crossfade = bitwise identity.
+- `delayFrames(ch)` = target tap, `maxDelayFrames()` = max of target, crossfade source and pending tap (both as of
+  the last `process`); `OutputMix::maxCalibrationDelayFrames()` feeds the engine's last-route tail wait.
+- Known effect: the trim sits before the linked limiter, so a positive trim on one channel can make the limiter
+  reduce all channels together.

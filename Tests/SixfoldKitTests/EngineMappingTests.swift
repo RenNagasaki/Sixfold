@@ -28,7 +28,9 @@ import Testing
             lfeGainDb: -3,
             safetyMs: 7,
             mode: .passthrough,
-            detectHoldSec: 42
+            detectHoldSec: 42,
+            channelTrimDb: [1.5, -3, 0, 12, -12, 0.5],
+            channelDelayMs: [0.1, 2.5, 30, 0, 12.3, 7]
         )
 
         let c = config.cValue
@@ -43,6 +45,8 @@ import Testing
         #expect(c.input_extra == (0, SF_CHANNEL_NONE, 2, 3, SF_CHANNEL_NONE, 7))
         #expect(c.mode == Int32(SF_MODE_PASSTHROUGH.rawValue))
         #expect(c.detect_hold_sec == 42)
+        #expect(c.output_trim_db == (1.5, -3, 0, 12, -12, 0.5))
+        #expect(c.output_delay_ms == (0.1, 2.5, 30, 0, 12.3, 7))
         #expect(RouteConfig(c) == config)
     }
 
@@ -63,6 +67,10 @@ import Testing
         #expect(c.input_extra == expected.input_extra)
         #expect(c.mode == expected.mode)
         #expect(c.detect_hold_sec == expected.detect_hold_sec)
+        #expect(c.output_trim_db == expected.output_trim_db)
+        #expect(c.output_delay_ms == expected.output_delay_ms)
+        #expect(RouteConfig.defaults.channelTrimDb == [0, 0, 0, 0, 0, 0])
+        #expect(RouteConfig.defaults.channelDelayMs == [0, 0, 0, 0, 0, 0])
     }
 
     @Test(arguments: [

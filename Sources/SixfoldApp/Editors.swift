@@ -389,6 +389,69 @@ struct TestToneEditor: View {
     }
 }
 
+struct CalibrationEditor: View {
+    let model: SettingsWindowModel
+
+    private var l10n: L10n { model.l10n }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
+                ForEach(model.calibrationRows) { row in
+                    GridRow {
+                        Text(row.label)
+                            .accessibilityHidden(true)
+                        Stepper(value: Binding(
+                            get: { Double(row.trimDb) },
+                            set: { model.setChannelTrim(Float($0), channel: row.id) }
+                        ), in: Self.trimRange, step: Double(OutputPreferences.trimStep)) {
+                            Text(l10n(.formatLabeled, l10n(.calibrationLevel), row.trimText))
+                                .monospacedDigit()
+                        }
+                        .accessibilityLabel(row.trimAccessibilityLabel)
+                        .accessibilityValue(row.trimText)
+                        HStack(spacing: 4) {
+                            Text(l10n(.calibrationDelay))
+                                .accessibilityHidden(true)
+                            TextField(row.delayAccessibilityLabel, value: delayBinding(row), format: delayFormat)
+                                .labelsHidden()
+                                .multilineTextAlignment(.trailing)
+                                .monospacedDigit()
+                                .frame(width: 56)
+                                .accessibilityLabel(row.delayAccessibilityLabel)
+                                .accessibilityValue(row.delayText)
+                            Text(l10n(.unitMilliseconds))
+                                .accessibilityHidden(true)
+                            Stepper(value: delayBinding(row), in: Self.delayRange, step: Double(OutputPreferences.delayStep)) {
+                                EmptyView()
+                            }
+                            .labelsHidden()
+                            .accessibilityLabel(row.delayAccessibilityLabel)
+                            .accessibilityValue(row.delayText)
+                        }
+                    }
+                }
+            }
+            Button(l10n(.calibrationReset)) { model.resetCalibration() }
+                .disabled(!model.canResetCalibration)
+        }
+    }
+
+    private var delayFormat: FloatingPointFormatStyle<Double> {
+        .number.precision(.fractionLength(1)).grouping(.never).locale(l10n.locale)
+    }
+
+    private func delayBinding(_ row: CalibrationRow) -> Binding<Double> {
+        Binding(
+            get: { Double(row.delayMs) },
+            set: { model.setChannelDelay(Float($0), channel: row.id) }
+        )
+    }
+
+    private static let trimRange = Double(OutputPreferences.trimRange.lowerBound)...Double(OutputPreferences.trimRange.upperBound)
+    private static let delayRange = Double(OutputPreferences.delayRange.lowerBound)...Double(OutputPreferences.delayRange.upperBound)
+}
+
 struct MeterStrip: View {
     let rows: [MeterRow]
 

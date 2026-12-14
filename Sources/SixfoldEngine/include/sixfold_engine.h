@@ -68,10 +68,12 @@ typedef struct {
   uint32_t input_extra[SF_INPUT_EXTRA_ROLES]; /* 0-based device input channel per C LFE Ls Rs Lb Rb, or SF_CHANNEL_NONE */
   int32_t mode;                    /* SfMode */
   float detect_hold_sec;           /* 5..60, release hold of the format detector */
+  float output_trim_db[SF_OUTPUT_CHANNELS];  /* -12..+12 per L R C LFE Ls Rs; calibration of the whole output */
+  float output_delay_ms[SF_OUTPUT_CHANNELS]; /* 0..30 per L R C LFE Ls Rs (see sf_engine_add_route) */
 } SfRouteConfig;
 
 /* ids 0, input 0/1, map 0..5, intensity 0.5, small_mask 0, crossover 80, lfe_gain 0, safety 2,
-   input_extra all SF_CHANNEL_NONE, mode SF_MODE_AUTO, detect_hold_sec 10 */
+   input_extra all SF_CHANNEL_NONE, mode SF_MODE_AUTO, detect_hold_sec 10, output_trim_db and output_delay_ms 0 */
 void sf_route_config_default(SfRouteConfig *config);
 /* New engine without routes; NULL only on allocation failure. */
 SixfoldEngine *sf_engine_create(void);
@@ -132,8 +134,8 @@ typedef struct {
 /* Validates the parameters (SF_ERR_INVALID_ARGUMENT, also for empty or NULL UIDs), rejects a duplicate key,
    a ninth route on an output and an output map conflict, then creates the route: PRIMING when both devices are
    present and fit, else WAITING_DEVICE / WAITING_FORMAT (still SF_OK; the engine keeps retrying). The first
-   route on an output sets the bus bass management from its config; later routes' bass fields are ignored (use
-   sf_engine_set_output_bass_management). */
+   route on an output sets the bus bass management and speaker calibration from its config; later routes' bass
+   and calibration fields are ignored (use sf_engine_set_output_bass_management / sf_engine_set_output_calibration). */
 int32_t sf_engine_add_route(SixfoldEngine *engine, const SfRouteConfig *config, const char *input_uid,
                             const char *output_uid, SfRouteId *route);
 /* Any state: fade out (20 ms) when running, detach from the output, free. The last route on an output stops
@@ -153,6 +155,13 @@ int32_t sf_engine_set_route_input_map(SixfoldEngine *engine, SfRouteId route, ui
 int32_t sf_engine_set_output_bass_management(SixfoldEngine *engine, const char *output_uid, uint32_t small_mask,
                                              float crossover_hz, float lfe_gain_db);
 int32_t sf_engine_set_output_test_tone(SixfoldEngine *engine, const char *output_uid, int32_t channel); /* -1 off, 0..5 */
+/* Speaker calibration per L R C LFE Ls Rs: trim -12..+12 dB, delay 0..30 ms. NULL UID or array, or any value out
+   of range or not finite -> SF_ERR_INVALID_ARGUMENT (checked first); no route uses output_uid (also an empty UID)
+   -> SF_ERR_ROUTE_NOT_FOUND. Applies live (smoothed trim, crossfaded delay), stored on the output and re-applied
+   to every new bus before it plays, so it survives bus restarts; a bus waiting for its device gets it at start. */
+int32_t sf_engine_set_output_calibration(SixfoldEngine *engine, const char *output_uid,
+                                         const float trim_db[SF_OUTPUT_CHANNELS],
+                                         const float delay_ms[SF_OUTPUT_CHANNELS]);
 /* Reads under the registry lock; fields may come from different moments. Meters start a new window, one reader
    each. Route meters: output = the route's pre-sum output. Unknown id or UID -> SF_ERR_ROUTE_NOT_FOUND. */
 int32_t sf_engine_get_route_stats(SixfoldEngine *engine, SfRouteId route, SfStats *stats);

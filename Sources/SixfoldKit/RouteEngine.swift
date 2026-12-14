@@ -23,6 +23,8 @@ public protocol RouteEngine: AnyObject {
     func setInputMap(_ map: InputChannelMap, for route: RouteID) throws(EngineError)
     func setBassManagement(outputUID: String, smallSpeakers: SpeakerMask, crossoverHz: Float, lfeGainDb: Float) throws(EngineError)
     func setTestTone(outputUID: String, _ channel: OutputChannel?) throws(EngineError)
+    /// Six values each in `OutputChannel` order; applied live without a restart.
+    func setCalibration(outputUID: String, trimDb: [Float], delayMs: [Float]) throws(EngineError)
     func routeStats(_ route: RouteID) throws(EngineError) -> RouteStats
     func routeMeters(_ route: RouteID) throws(EngineError) -> RouteMeters
     func outputStats(outputUID: String) throws(EngineError) -> OutputStats
@@ -79,6 +81,13 @@ public final class CoreRouteEngine: RouteEngine {
 
     public func setTestTone(outputUID: String, _ channel: OutputChannel?) throws(EngineError) {
         try EngineError.check(sf_engine_set_output_test_tone(handle, outputUID, Int32(channel?.rawValue ?? -1)))
+    }
+
+    public func setCalibration(outputUID: String, trimDb: [Float], delayMs: [Float]) throws(EngineError) {
+        precondition(trimDb.count == Int(SF_OUTPUT_CHANNELS) && delayMs.count == Int(SF_OUTPUT_CHANNELS))
+        var trim = trimDb
+        var delay = delayMs
+        try EngineError.check(sf_engine_set_output_calibration(handle, outputUID, &trim, &delay))
     }
 
     public func routeStats(_ route: RouteID) throws(EngineError) -> RouteStats {

@@ -36,7 +36,8 @@ flowchart LR
     Fade --> Sum[Output bus: sum of up to 8 routes]
     In2[Other routes<br/>same pipeline] --> Sum
     Sum --> Tone[Test tone]
-    Tone --> Lim[Peak limiter<br/>-0.1 dBFS, 1.5 ms lookahead]
+    Tone --> Cal[Speaker calibration<br/>trim + delay per channel]
+    Cal --> Lim[Peak limiter<br/>-0.1 dBFS, 1.5 ms lookahead]
     Lim --> Out[Output device<br/>6 of 2-8 ch]
     Ctl[Drift controller] -. ratio .-> Res
     Ring -. fill .-> Ctl
@@ -54,7 +55,8 @@ flowchart LR
   route (M3.5, macOS 14.4+): the Kit taps the app's processes (helpers included) on the output device the app
   plays on with a private CoreAudio process tap and hands the engine a private tap-only aggregate device as an
   ordinary input UID; by default the app is muted while routed. Several routes run at once; up to 8 routes on one output device are summed at unity gain in an
-  output bus (one output IOProc per device, one input IOProc per route), followed by the test tone and a linked
+  output bus (one output IOProc per device, one input IOProc per route), followed by the test tone, the speaker
+  calibration (per-channel trim -12..+12 dB and delay 0..30 ms, live and click-free, M4) and a linked
   lookahead peak limiter (ceiling -0.1 dBFS sample peak, 1.5 ms lookahead, 100 ms release, bit-exact delay while
   nothing exceeds the ceiling) (M3). A same-device route whose input and output channels overlap shows a
   feedback warning but is not blocked.
@@ -94,7 +96,7 @@ flowchart LR
 buffer, polyphase drift resampler, fill estimator, PI drift controller, biquad and LR4 crossover, time-domain
 upmix, input format detector, passthrough stage with 7.1 fold, seam queue and dip, test tone, meter,
 smoothed values, fades, `Route`, which ties them into one input -> output path, and the output bus DSP
-`OutputMix` (sum, test tone, `PeakLimiter`, output meter).
+`OutputMix` (sum, test tone, `ChannelCalibration`, `PeakLimiter`, output meter).
 
 **SixfoldEngine** (`Sources/SixfoldEngine/`): runs several routes on CoreAudio. A `DeviceBackend` interface
 (real: `CoreAudioBackend`, tests: `FakeBackend`) hides the HAL; the engine resolves devices by UID, validates
@@ -125,8 +127,8 @@ the app delegate calls `shutdown()` on every termination (Quit and logout).
    from device gaps, cycles without data and overruns queued); output IOProc of the output device -> for every
    route on it: seam dip -> resampler (ratio from the drift controller) -> upmix with bass management and
    passthrough with 7.1 fold in parallel -> mode crossfade (auto: passthrough while 5.1/7.1 is detected) ->
-   fades, output-gap fade-in, route meters; then the bus: unity sum -> test tone -> peak limiter -> output meter ->
-   output map -> device output channels.
+   fades, output-gap fade-in, route meters; then the bus: unity sum -> test tone -> speaker calibration -> peak
+   limiter -> output meter -> output map -> device output channels.
 2. Clock: both IOProcs of a route report their callback time to the fill estimator; the drift controller turns
    the timestamp-corrected fill into a resampler ratio, frozen while priming or while the input stalls.
 3. Control: menu or settings window -> `MenuModel` / `SettingsWindowModel` -> `RoutesController` ->
@@ -162,7 +164,7 @@ the app delegate calls `shutdown()` on every termination (Quit and logout).
 |---|---|
 | C API contract | `Sources/SixfoldEngine/include/sixfold_engine.h` |
 | Route state machine, priming, stall detection | `Sources/SixfoldCore/route.cpp` |
-| Output bus DSP (sum, test tone, limiter, output meter) | `Sources/SixfoldCore/output_mix.cpp`, `Sources/SixfoldCore/peak_limiter.cpp` |
+| Output bus DSP (sum, test tone, speaker calibration, limiter, output meter) | `Sources/SixfoldCore/output_mix.cpp`, `Sources/SixfoldCore/channel_calibration.cpp`, `Sources/SixfoldCore/peak_limiter.cpp` |
 | Resampler | `Sources/SixfoldCore/resampler.cpp` |
 | Drift control | `Sources/SixfoldCore/drift_controller.cpp`, `Sources/SixfoldCore/fill_estimator.cpp` |
 | Upmix and bass management | `Sources/SixfoldCore/upmix.cpp`, `Sources/SixfoldCore/crossover.cpp` |

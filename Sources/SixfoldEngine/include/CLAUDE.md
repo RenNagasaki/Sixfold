@@ -10,7 +10,7 @@ Area file: [../CLAUDE.md](../CLAUDE.md). Root: [CLAUDE.md](../../../CLAUDE.md).
 - Calls: `sf_engine_create` (no routes), `sf_engine_add_route(config, input_uid, output_uid, &id)`,
   `sf_engine_remove_route(id)`, per route `set_route_intensity`/`set_route_mode`/`set_route_detect_hold`/
   `set_route_input_map` (M3.5), per output
-  UID `set_output_bass_management`/`set_output_test_tone` (-1 off, 0..5), reads `get_route_stats`,
+  UID `set_output_bass_management`/`set_output_test_tone` (-1 off, 0..5)/`set_output_calibration` (M4), reads `get_route_stats`,
   `get_route_meters`, `get_output_stats`, `get_output_meters`, `sf_engine_destroy`. A route is keyed by (input UID,
   output UID); `SfRouteId` (0 = no route) is the handle of one add, new on every add.
 - `sf_engine_destroy` removes every route, fading all buses out at once (one wait), cancels the timers, removes the
@@ -33,11 +33,16 @@ Area file: [../CLAUDE.md](../CLAUDE.md). Root: [CLAUDE.md](../../../CLAUDE.md).
 - `SfRouteConfig`: `input_device`/`output_device` are ignored (routes resolve by UID). Input roles L/R
   (`input_left/right`, equal allowed) plus `input_extra[6]` (C LFE Ls Rs Lb Rb, `SF_CHANNEL_NONE` = unwired),
   `output_map[6]` (device channel per L R C LFE Ls Rs, distinct), intensity 0..1, `small_mask`, crossover 40..200
-  Hz, LFE gain -20..+10 dB, safety 0..20 ms, `mode` (auto/upmix/passthrough), `detect_hold_sec` 5..60. Input and
-  output may be the same device. The first route on an output sets the bus bass management from its config; later
-  routes' bass fields are ignored (use `set_output_bass_management`).
+  Hz, LFE gain -20..+10 dB, safety 0..20 ms, `mode` (auto/upmix/passthrough), `detect_hold_sec` 5..60, appended in M4
+  `output_trim_db[6]` -12..+12 and `output_delay_ms[6]` 0..30 (default 0). Input and output may be the same device.
+  The first route on an output sets the bus bass management and speaker calibration from its config; later routes'
+  fields are ignored (use `set_output_bass_management` / `set_output_calibration`).
+- `set_output_calibration(uid, trim_db[6], delay_ms[6])`: NULL UID or array, a value out of range or not finite ->
+  `SF_ERR_INVALID_ARGUMENT` (first, also for an unknown UID); no bus for the UID (also empty) ->
+  `SF_ERR_ROUTE_NOT_FOUND`. Stored on the bus and applied live (trim smoothed, delay crossfaded 20 ms); a bus waiting
+  for its device applies it at its start.
 - `add_route` order, first failure wins: NULL id pointer, NULL or empty UID -> `SF_ERR_INVALID_ARGUMENT`;
-  `validateRouteConfig`: parameters (intensity, bass management, safety, mode, hold; NaN/inf rejected) -> output map
+  `validateRouteConfig`: parameters (intensity, bass management, calibration, safety, mode, hold; NaN/inf rejected) -> output map
   duplicates -> extras duplicates (equal to L, R or another extra), all `SF_ERR_INVALID_ARGUMENT`; then on the
   control queue duplicate key -> ninth route on the output -> output map conflict.
 - Every start and restart attempt checks the devices, UIDs resolved again: output present and alive -> output map

@@ -2,6 +2,8 @@
 
 #include "channel_map.hpp"
 
+#include "sixfold/channel_calibration.hpp"
+
 #include <cmath>
 #include <vector>
 
@@ -21,6 +23,9 @@ int32_t validateParameters(const SfRouteConfig& config) {
     }
     if (int32_t result = validateBassManagement(config.small_mask, config.crossover_hz, config.lfe_gain_db);
         result != SF_OK) {
+        return result;
+    }
+    if (int32_t result = validateCalibration(config.output_trim_db, config.output_delay_ms); result != SF_OK) {
         return result;
     }
     if (int32_t result = validateSafetyMs(config.safety_ms); result != SF_OK) {
@@ -90,6 +95,17 @@ int32_t validateBassManagement(std::uint32_t smallMask, float crossoverHz, float
 
 int32_t validateTestTone(int32_t channel) {
     return channel >= -1 && channel < SF_OUTPUT_CHANNELS ? SF_OK : SF_ERR_INVALID_ARGUMENT;
+}
+
+int32_t validateCalibration(const float* trimDb, const float* delayMs) {
+    using Calibration = sixfold::ChannelCalibration;
+    for (int c = 0; c < SF_OUTPUT_CHANNELS; ++c) {
+        if (!inRange(trimDb[c], Calibration::kMinTrimDb, Calibration::kMaxTrimDb) ||
+            !inRange(delayMs[c], 0.0f, Calibration::kMaxDelayMs)) {
+            return SF_ERR_INVALID_ARGUMENT;
+        }
+    }
+    return SF_OK;
 }
 
 int32_t validateSafetyMs(float safetyMs) {

@@ -40,7 +40,7 @@ portal derives progress and status from the checkboxes.
 
 ## M4: Calibration, profiles and app life cycle
 
-- [ ] Per-channel level and delay
+- [x] Per-channel level and delay
 - [ ] Test-signal wizard for speaker setup
 - [ ] Profiles (routes + settings), switch from the menu bar
 - [x] Autostart at login
