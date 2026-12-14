@@ -318,15 +318,18 @@ extension Harness {
         #expect(controller.message == nil)
     }
 
-    @Test func appRoutesBelowMacOS144AreBlockedWithTheNote() async {
+    @Test func appRoutesBelowMacOS144WaitWithTheNoteAndNeverReachTheEngine() async {
         harness.appRoutesSupported = false
         await harness.addApp()
         let window = harness.makeWindow()
 
         await controller.enable(spotify)
 
-        #expect(controller.isEnabled(spotify) == false)
+        #expect(controller.isEnabled(spotify))
+        #expect(controller.isRunning(spotify) == false)
+        #expect(harness.count("addRoute") == 0)
         #expect(controller.routeMessages[spotify] == .appRoutesUnavailable)
+        #expect(harness.makeMenu().rows.first?.status == "Waiting")
         #expect(harness.makeMenu().rows.first?.messageText == "App sources need macOS 14.4 or later.")
         #expect(window.canChooseAppSource == false)
         #expect(window.appSourceNote == "App sources need macOS 14.4 or later.")
@@ -886,7 +889,7 @@ extension Harness {
         #expect(controller.enableBlocker(for: spotify) == nil)
     }
 
-    @Test func pendingLaunchProbeBlocksAppAndDeviceRoutesUntilItReturns() async {
+    @Test func pendingLaunchProbeKeepsAppAndDeviceRoutesWaitingAndStartsThemWhenItReturns() async {
         harness.addRoutes(Fixtures.loopbackToHdmi)
         await harness.addApp()
         await harness.tapSystem.holdProbes()
@@ -900,17 +903,23 @@ extension Harness {
         await controller.enable(spotify)
         await controller.enable(Fixtures.loopbackToHdmi)
 
-        #expect(controller.isEnabled(spotify) == false)
-        #expect(controller.isEnabled(Fixtures.loopbackToHdmi) == false)
+        #expect(controller.isEnabled(spotify))
+        #expect(controller.isEnabled(Fixtures.loopbackToHdmi))
+        #expect(controller.isRunning(spotify) == false)
+        #expect(controller.isRunning(Fixtures.loopbackToHdmi) == false)
+        #expect(menu.rows.map(\.status) == ["Waiting for audio capture permission", "Waiting for audio capture permission"])
         #expect(harness.count("addRoute") == 0)
 
         await harness.tapSystem.releaseProbe(result: .success(.seconds(2)))
-        #expect(await waitUntil { controller.captureProbe == .done })
+        await controller.awaitPendingStarts()
 
+        #expect(controller.captureProbe == .done)
         #expect(controller.enableBlocker(for: spotify) == nil)
         #expect(controller.enableBlocker(for: Fixtures.loopbackToHdmi) == nil)
-        await controller.enable(Fixtures.loopbackToHdmi)
-        #expect(controller.isEnabled(Fixtures.loopbackToHdmi))
+        #expect(harness.log.entries(withPrefix: "addRoute") == [
+            "addRoute input=loopback output=hdmi", "addRoute input=\(spotifyAggregate) output=usb",
+        ])
+        #expect(controller.routeMessages.isEmpty)
     }
 
     @Test func failedLaunchProbeLetsEnableAndShowsThePermissionWaitUntilTheRerunReturns() async {

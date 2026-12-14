@@ -1,6 +1,6 @@
 import Foundation
 
-/// One enabled route at one poll: its stats and the stats of its output.
+/// One running route at one poll: its stats and the stats of its output.
 public struct SoakRow: Equatable, Sendable {
     public var key: RouteKey
     public var stats: RouteStats

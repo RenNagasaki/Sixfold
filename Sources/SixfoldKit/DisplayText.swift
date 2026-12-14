@@ -13,7 +13,7 @@ public enum StatusMessage: Equatable, Sendable {
     case tapFailed(TapError)
     /// The tap delivers only zeros while the app plays: the audio capture permission is probably missing.
     case captureMissing(app: String)
-    /// The audio capture prompt is open or not answered yet; app routes wait for it.
+    /// The audio capture prompt is open or not answered yet; every route waits for it.
     case capturePermissionPending
     /// App routes need macOS 14.4.
     case appRoutesUnavailable
@@ -25,11 +25,18 @@ public enum StatusMessage: Equatable, Sendable {
     }
 }
 
-/// Why an enabled app route does not play yet, in precedence order; device and format waits come from the engine.
+/// Why a running app route does not play yet, in precedence order; device and format waits come from the engine.
 public enum AppRouteWait: Equatable, Sendable {
     case capturePermission
     case app(String)
     case appToPlay(String)
+}
+
+/// Why a route that is on has no engine route yet; the row message carries the cause of `.blocked`.
+public enum RouteStartWait: Equatable, Sendable {
+    case capturePermission
+    case device(String)
+    case blocked
 }
 
 public enum PrivacySettings {
@@ -86,6 +93,19 @@ enum RouteNotes {
     }
 }
 
+/// The autostart toggle as the menu and the General page show it.
+public struct AutostartRow: Equatable, Sendable {
+    public let label: String
+    public let isOn: Bool
+    public let canToggle: Bool
+    /// Why the toggle is disabled, or what the user still has to do for an on login item.
+    public let hintText: String?
+    /// The hint comes with a button that calls `openLoginItems()` on the model.
+    public let opensLoginItems: Bool
+    public let openLoginItemsLabel: String
+    public let errorText: String?
+}
+
 /// Localized texts shared by the menu and the settings window.
 public struct DisplayText: Sendable {
     public let l10n: L10n
@@ -98,13 +118,22 @@ public struct DisplayText: Sendable {
         l10n(.routeLabel, input, output)
     }
 
-    /// Off while disabled; format and mode while active; the waiting state with its reason. An app route's wait
-    /// for the permission or the app wins over the engine state; waiting to play only shows while priming or running.
-    public func routeStatus(isEnabled: Bool, stats: RouteStats, mode: RouteMode, appWait: AppRouteWait? = nil) -> String {
+    /// Off while off; the start wait while on without an engine route; format and mode while active; the waiting
+    /// state with its reason. An app route's wait for the permission or the app wins over the engine state; waiting
+    /// to play only shows while priming or running.
+    public func routeStatus(
+        isEnabled: Bool, stats: RouteStats, mode: RouteMode, appWait: AppRouteWait? = nil, startWait: RouteStartWait? = nil
+    ) -> String {
         guard isEnabled else { return l10n(.statusOff) }
+        switch startWait {
+        case .capturePermission: return l10n(.statusWaitingCapture)
+        case .device(let name): return l10n(.statusWaitingFor, name)
+        case .blocked: return l10n(.statusWaitingBlocked)
+        case nil: break
+        }
         switch appWait {
         case .capturePermission: return l10n(.statusWaitingCapture)
-        case .app(let name): return l10n(.statusWaitingApp, name)
+        case .app(let name): return l10n(.statusWaitingFor, name)
         case .appToPlay(let name) where stats.state.isActive: return l10n(.statusWaitingAppToPlay, name)
         default: break
         }
@@ -174,6 +203,34 @@ public struct DisplayText: Sendable {
         case .captureMissing(let app): l10n(.messageCaptureMissing, app)
         case .capturePermissionPending: l10n(.statusWaitingCapture)
         case .appRoutesUnavailable: l10n(.noteAppRoutesUnavailable)
+        }
+    }
+
+    @MainActor
+    public func autostartRow(_ model: AutostartModel) -> AutostartRow {
+        AutostartRow(
+            label: l10n(.autostart),
+            isOn: model.isOn,
+            canToggle: model.isAvailable,
+            hintText: autostartHint(model.status),
+            opensLoginItems: model.needsApproval,
+            openLoginItemsLabel: l10n(.autostartOpenLoginItems),
+            errorText: model.error.map(autostartError)
+        )
+    }
+
+    public func autostartHint(_ status: LoginItemStatus) -> String? {
+        switch status {
+        case .requiresApproval: l10n(.autostartRequiresApproval)
+        case .unavailable: l10n(.autostartUnavailable)
+        case .enabled, .disabled: nil
+        }
+    }
+
+    public func autostartError(_ error: AutostartError) -> String {
+        switch error {
+        case .registerFailed: l10n(.autostartRegisterFailed)
+        case .unregisterFailed: l10n(.autostartUnregisterFailed)
         }
     }
 

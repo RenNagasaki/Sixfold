@@ -210,11 +210,16 @@ final class FakeEngine: RouteEngine {
     }
 }
 
+/// With `holdsRequests` a request stays in flight until `releaseRequests()`.
 @MainActor
 final class FakePermission: MicrophonePermission {
     var status: MicrophonePermissionStatus
     var grantsRequest = true
+    var holdsRequests = false
+    /// The prompt was dismissed: the request returns without a grant and the status stays undetermined.
+    var leavesUndetermined = false
     private(set) var requestCount = 0
+    private var held: [CheckedContinuation<Void, Never>] = []
 
     init(_ status: MicrophonePermissionStatus) {
         self.status = status
@@ -222,8 +227,24 @@ final class FakePermission: MicrophonePermission {
 
     func request() async -> Bool {
         requestCount += 1
+        if holdsRequests {
+            await withCheckedContinuation { held.append($0) }
+        }
+        if leavesUndetermined {
+            return false
+        }
         status = grantsRequest ? .granted : .denied
         return grantsRequest
+    }
+
+    var pendingRequests: Int { held.count }
+
+    func releaseRequests() {
+        let continuations = held
+        held = []
+        for continuation in continuations {
+            continuation.resume()
+        }
     }
 }
 
@@ -398,6 +419,38 @@ final class FakeAppLocator: AppLocator {
     }
 }
 
+struct FakeLoginItemFailure: Error {}
+
+@MainActor
+final class FakeLoginItem: LoginItem {
+    var status: LoginItemStatus
+    var registerFails = false
+    var unregisterFails = false
+    private(set) var registerCalls = 0
+    private(set) var unregisterCalls = 0
+    private(set) var settingsOpened = 0
+
+    init(status: LoginItemStatus) {
+        self.status = status
+    }
+
+    func register() throws {
+        registerCalls += 1
+        if registerFails { throw FakeLoginItemFailure() }
+        status = .enabled
+    }
+
+    func unregister() throws {
+        unregisterCalls += 1
+        if unregisterFails { throw FakeLoginItemFailure() }
+        status = .disabled
+    }
+
+    func openSystemSettings() {
+        settingsOpened += 1
+    }
+}
+
 @MainActor
 final class Harness {
     let environment = TestEnvironment()
@@ -414,6 +467,8 @@ final class Harness {
     let statsScheduler = FakeScheduler()
     let clock = FakeClock(Fixtures.utc("2026-12-09T10:00:00Z"))
     let activity = FakeActivity()
+    let loginItem = FakeLoginItem(status: .disabled)
+    let autostart: AutostartModel
     let soakLogger: CsvSoakLogger
     let tapManager: LoggingTapManager
     var appRoutesSupported = true
@@ -421,6 +476,7 @@ final class Harness {
 
     init(apps: [AudioApp] = []) {
         soakLogger = CsvSoakLogger(directory: environment.directory, clock: clock)
+        autostart = AutostartModel(loginItem: loginItem)
         engine = FakeEngine(log: log)
         appCatalog = FakeAppProcessCatalog(apps: apps)
         tapSystem = FakeProcessTapSystem(log: log, devices: AppFixtures.tapDevices, defaultOutput: "builtin")
@@ -450,11 +506,11 @@ final class Harness {
     }
 
     func makeMenu(l10n: L10n = Fixtures.english) -> MenuModel {
-        MenuModel(controller: controller, l10n: l10n)
+        MenuModel(controller: controller, autostart: autostart, l10n: l10n)
     }
 
     func makeWindow(l10n: L10n = Fixtures.english) -> SettingsWindowModel {
-        SettingsWindowModel(controller: controller, l10n: l10n, appLocator: appLocator, ownBundleID: "dev.sixfold.Sixfold")
+        SettingsWindowModel(controller: controller, autostart: autostart, l10n: l10n, appLocator: appLocator, ownBundleID: "dev.sixfold.Sixfold")
     }
 
     func addRoutes(_ keys: RouteKey...) {

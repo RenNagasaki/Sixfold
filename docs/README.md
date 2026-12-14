@@ -79,7 +79,7 @@ flowchart LR
   input seams (device gaps, overruns, discards) are dipped, output gaps faded in.
 - **App capture permission (M3.5):** the audio capture prompt blocks the thread that creates the first IOProc on a
   tap aggregate, and while it is open the HAL blocks starting any device of the process. So a capture probe runs
-  off the main actor at every launch, and no route can be enabled until it returns. A denied tap reports no error
+  off the main actor at every launch, and no route starts until it returns. A denied tap reports no error
   and delivers zeros; a heuristic on the engine's `input_signal_cycles` shows a hint with a button to the privacy
   pane and rebuilds the tap every 5 s until signal arrives.
 - Sample rate follows the device. Devices stay running continuously; every transition fades (users hear
@@ -108,11 +108,14 @@ lists devices and follows their changes, `CoreAudioAppProcessCatalog` lists runn
 `CoreAudioProcessTapSystem` creates and destroys taps and tap aggregates on its own serial queue,
 `CoreProcessTapManager` decides per app route which device to tap with which input map and reports changes, `UserDefaultsSettingsStore` persists `SixfoldSettings` (route list,
 settings per route and per output device) as JSON and migrates the M1/M2 keys once, `RoutesController` enables,
-configures and polls the routes and sequences every tap change on a per-route operation chain, `CsvSoakLogger` writes the soak log, `MenuModel` and `SettingsWindowModel` drive
+configures and polls the routes (persisted on/off toggle; on routes that cannot start yet wait and start by
+themselves) and sequences every tap change on a per-route operation chain, `CsvSoakLogger` writes the soak log,
+`ServiceManagementLoginItem` + `AutostartModel` handle "Open at login", `MenuModel` and `SettingsWindowModel` drive
 the menu and the settings window, `DisplayText` and `L10n` provide the en/de texts.
 
 **SixfoldApp** (`Sources/SixfoldApp/`): the `MenuBarExtra` app; builds the Kit objects and shows the route list
-in the menu and the route and output editors in a separate settings window (not opened at launch).
+in the menu and the General page, route and output editors in a separate settings window (not opened at launch);
+the app delegate calls `shutdown()` on every termination (Quit and logout).
 
 **sixfold-render** (`tools/render/`): command-line tool that upmixes a stereo WAV file offline.
 
@@ -137,7 +140,7 @@ in the menu and the route and output editors in a separate settings window (not 
    menu rows, settings window counters and meters, soak CSV in `~/Library/Logs/Sixfold/` (one row per route).
 6. App routes: at launch `RoutesController.start()` runs the capture probe (private empty tap on the default
    output, IOProc created, started and destroyed off the main actor; the prompt appears here on the first launch;
-   every route enable is blocked until it returns). Enable: engine `addRoute` with the tap aggregate UID
+   no route starts until it returns). Enable: engine `addRoute` with the tap aggregate UID
    `sixfold.apptap:<bundle id>|<output UID>` and the planned input map (route waits in `WAITING_DEVICE`) -> on the
    route's operation chain the tap manager builds tap and tap aggregate -> the engine's device-list listener starts
    the route. App process list or tapped device layout changes -> tap event (debounced 200/500 ms) -> chain:
@@ -145,7 +148,13 @@ in the menu and the route and output editors in a separate settings window (not 
    teardown, "Waiting for <app>"; relaunch -> build. `pollStats` watches `input_signal_cycles` for the capture
    hint and the paused-app status.
 7. Settings: `RoutesController` edits -> `SixfoldSettings` -> `UserDefaultsSettingsStore` (JSON under
-   `settings.v3`); the device catalog's change stream refreshes the device list and the stored device names.
+   `settings.v3`, incl. each route's on/off toggle); the device catalog's change stream refreshes the device list
+   and the stored device names.
+8. Launch and restore (M4): login item (`SMAppService.mainApp`, optional) or user starts the app -> settings loaded,
+   every on route is waiting -> `start()` starts the capture probe and tries every on route; a route starts once the
+   probe ended, its devices are present and the microphone is granted (one shared request, only after the probe),
+   retried on every device list change, at probe end and when the request returns; a map that does not fit the
+   device switches the route off with the problem message.
 
 ## Where is what in the code
 
@@ -166,7 +175,8 @@ in the menu and the route and output editors in a separate settings window (not 
 | Output channel map | `Sources/SixfoldEngine/channel_map.cpp`, `Sources/SixfoldKit/RouteTypes.swift` |
 | Swift engine wrapper | `Sources/SixfoldKit/RouteEngine.swift` |
 | Settings persistence | `Sources/SixfoldKit/SixfoldSettings.swift` |
-| Route enable/disable, setters, polling, feedback warning | `Sources/SixfoldKit/RoutesController.swift` |
+| Route enable/disable, restore and waiting routes, setters, polling, feedback warning | `Sources/SixfoldKit/RoutesController.swift` |
+| Login item (autostart) | `Sources/SixfoldKit/LoginItem.swift`, `Sources/SixfoldApp/GeneralDetailView.swift` |
 | Device list and change listeners | `Sources/SixfoldKit/AudioDeviceCatalog.swift` |
 | App audio processes and grouping by app | `Sources/SixfoldKit/AppProcessCatalog.swift` |
 | Process taps, tap aggregates, capture probe (HAL) | `Sources/SixfoldKit/ProcessTapSystem.swift` |

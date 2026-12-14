@@ -1,6 +1,6 @@
 # Sixfold
 <!-- developer-index: v1 -->
-As of: 2026-12-12
+As of: 2026-12-14
 
 - Product: open-source macOS menu bar app that upmixes stereo to 5.1 in real time and passes real 5.1/7.1
   input through (auto-detected, manual override) (AGPL-3.0). Several routes (input device or one running app ->
@@ -18,7 +18,7 @@ As of: 2026-12-12
 |---|---|---|
 | `Sources/SixfoldCore` | C++ DSP core, no OS dependency, headers `include/sixfold/*.hpp` | `Sources/SixfoldCore/CLAUDE.md` |
 | `Sources/SixfoldEngine` | C++ engine on the HAL: routes, output buses, control queue, restart policy; C API `include/sixfold_engine.h` (only interface to Swift) | `Sources/SixfoldEngine/CLAUDE.md`, `Sources/SixfoldEngine/include/CLAUDE.md` |
-| `Sources/SixfoldKit` | Swift protocols + implementations: engine wrapper, routes controller (per-route tap operation chain), device catalog, app process catalog, process tap system and manager (app routes, capture probe), settings (`settings.v3` JSON, M1/M2 migration), soak log, menu and settings-window models, display texts, L10n | `Sources/SixfoldKit/CLAUDE.md`, `Sources/SixfoldKit/app-routes.md` |
+| `Sources/SixfoldKit` | Swift protocols + implementations: engine wrapper, routes controller (per-route tap operation chain, persisted on/off toggles, waiting routes restored at launch), device catalog, app process catalog, process tap system and manager (app routes, capture probe), settings (`settings.v3` JSON, M1/M2 migration), login item (autostart via `SMAppService`), soak log, menu and settings-window models, display texts, L10n | `Sources/SixfoldKit/CLAUDE.md`, `Sources/SixfoldKit/app-routes.md` |
 | `Sources/SixfoldApp` | SwiftUI `MenuBarExtra` (route list) + settings window, wires Kit implementations by constructor injection | `Sources/SixfoldKit/CLAUDE.md` |
 | `tools/render` | `sixfold-render`: offline upmix of a stereo WAV to 6 channels (CMake only) | - |
 

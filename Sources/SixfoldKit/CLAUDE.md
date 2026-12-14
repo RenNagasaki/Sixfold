@@ -10,7 +10,9 @@ Root: [CLAUDE.md](../../CLAUDE.md).
   map, small speakers, crossover 40..200, LFE gain -20..+10). Preferences outlive their route (remove and re-add
   keeps them). `addRoute` rejects a duplicate key and a ninth route per output UID; `replaceRoute` keeps the old
   preferences unless the new key has its own, without the input map when the input changed (also between a device
-  and an app source). The on/off state and safety (C default 2 ms) are not persisted.
+  and an app source). `RouteDefinition.enabled` = the persisted on/off toggle (decoded only when present, so older
+  JSON loads with every route off and older builds ignore it; `replaceRoute` stores `false`). Safety (C default
+  2 ms) is not persisted.
 - App route key: `RouteKey.app(bundleID:outputUID:)` = input UID `sixfold.app:<bundle id>`; `appBundleID` / `isApp`
   (nil / false for device routes). The stored `inputName` of an app route is the app name.
 - `SettingsStore` protocol + `UserDefaultsSettingsStore`: one JSON value under `settings.v3` (sorted keys); missing
@@ -39,20 +41,30 @@ Root: [CLAUDE.md](../../CLAUDE.md).
   stop states -> idle; `RouteInterruption`; `EngineError` with localized messages; `OutputStats`, `OutputMeters`).
 - `RoutesController` (`@MainActor @Observable`, constructor-injected engine, catalog, permission, settings store,
   soak logger, stats and meter schedulers, clock, activity guard, app process catalog, process tap manager, tap
-  retry scheduler, `appRoutesSupported`): a route is enabled exactly while it has an engine `RouteID` (new on every
-  enable). Enable: device routes ask for the microphone (requested while undetermined, message when denied); app
-  routes skip it and start the tap instead (App routes below). Then blockers (pending capture probe for every
-  route, device absent, input or output map problem; app routes: below macOS 14.4, output absent, output map) refuse
-  without calling the engine; the add config carries the route preferences and the output's bass settings. Live
-  setters go by route id or output UID; test tone only while a route on the output is enabled. Device, source and
+  retry scheduler, `appRoutesSupported`). On vs running (M4): "on" = `isEnabled` = the persisted toggle; "running" =
+  `isRunning` = it has an engine `RouteID` (new on every start); an on route that does not run is waiting
+  (`startWait(for:)` -> `RouteStartWait` `.capturePermission` / `.device(name)` / `.blocked`). User `enable` refuses
+  only a map problem with the devices present (stays off); otherwise it persists on and calls `attemptStart`. User
+  `disable` persists off, clears the waiting message, then `stopEngineRoute`; `shutdown()` (Quit and the app
+  delegate's `applicationWillTerminate`, idempotent) only stops engine routes and sets `isShutDown`, so the toggles
+  survive and no later trigger reaches the engine. `attemptStart` (sync on the main actor): probe pending ->
+  `.capturePermissionPending`; app route below 14.4 -> `.appRoutesUnavailable`; device absent -> `.deviceUnavailable`;
+  input or output map problem -> switched off (persisted) with the problem message; device routes need the
+  microphone: every user enable and every route restored at launch is owed one request (`requestOwed`), owed routes
+  share one `permission.request()` made only after the probe and with the devices present, denied or answered
+  without a grant -> `.microphoneDenied`; then the engine add (error -> `.engine`, route stays on). The add config
+  carries the route preferences and the output's bass settings. Triggers (`startWaitingRoutes`): end of `start()`,
+  `observeCatalogChanges` (once after subscribing and per list), probe leaving `.pending` (`noteProbeState`), end of
+  the shared request; no timer. Tests wait with `awaitPendingStarts()`. Live
+  setters go by route id or output UID; test tone only while a route on the output runs. Device, source and
   input-map edits only while the route is off (exception: tap rebuilds change an app route's map live, the user
-  cannot edit it); output-map edits only while every route on that output is off. `.microphoneDenied` shows only
-  while an enabled route is a device route. The controller never restarts routes: the engine
+  cannot edit it); output-map edits only while no route on that output runs (waiting routes do not block).
+  `.microphoneDenied` shows only while a running route is a device route. The controller never restarts routes: the engine
   does, and the status shows `WAITING_DEVICE`/`WAITING_FORMAT` with the last error (else the interruption).
-- Polling: stats every 1 s for every enabled route and its output; meters every 50 ms only for the route or output
+- Polling: stats every 1 s for every running route and its output; meters every 50 ms only for the route or output
   selected in the settings window while it is visible. `ProcessActivityGuard` (`Scheduling.swift`) keeps App Nap
-  away while any route is enabled. Device names are refreshed from the catalog and persisted. `shutdown()` disables
-  every route and stops the soak log.
+  away while any route is on (`updateActivity()`; a waiting route must see device events promptly at login). Device names are refreshed from the catalog and persisted. `shutdown()` stops
+  every running route and stops the soak log.
 - Feedback warning: `RoutesController.feedbackChannels(for:)` = device channels a same-device route both reads
   (input map) and writes (output map); `DisplayText.feedbackWarning` (en + de) shows in the menu row, the route
   page, the output page and the add-route sheet. It only warns, enabling is never blocked.
@@ -69,25 +81,35 @@ probe and heuristic, coreaudiod restart, statuses, limitations). Read it before 
 Kit log: `os` `Logger` subsystem `dev.sixfold.kit`, category `taps` (failed tap HAL calls, orphan removal, restarts).
 
 ## Models and UI
-- `DisplayText`: localized texts shared by menu and window: route label `"%@ -> %@"`, status (Off; while active
-  format, active mode, auto/manual; "Waiting for device"/"Waiting for a supported format" with the reason),
+- `DisplayText`: localized texts shared by menu and window: route label `"%@ -> %@"`, status (Off; while running
+  format, active mode, auto/manual; "Waiting for device"/"Waiting for a supported format" with the reason; while
+  waiting "Waiting for <device>" (`status.waitingFor`, shared with app waits), the capture wait, or "Waiting"
+  (`status.waitingBlocked`) with the cause as the row message), autostart row, hint and errors,
   messages, meter rows (input rows only for wired roles), route and output counter rows.
 - `MenuModel`: one row per route (label, status, toggle, message or enable blocker, feedback or double playback
   warning, "muted by another route" note, `opensPrivacySettings` for the capture hint), empty state, soak-log
-  toggle, shutdown. `SettingsWindowModel`: selection of a route or an output, add-route draft (source kind device |
+  toggle, autostart row, shutdown; `hasRunningRoutes` fills the menu bar icon. Autostart (`LoginItem.swift`):
+  `LoginItem` protocol + `ServiceManagementLoginItem` (`SMAppService.mainApp`; `.notFound`/`.notRegistered` ->
+  disabled and registrable, ad-hoc builds report `.notFound` before the first register; unknown -> unavailable) and
+  one `@Observable AutostartModel` shared by both models (`isOn` = enabled or requires approval, error after a failed
+  register/unregister, status refreshed on appear); tests use `FakeLoginItem` (`Fakes.swift`).
+  `SettingsWindowModel`: selection of General, a route or an output (removal resets it only when the selected item
+  is gone), add-route draft (source kind device |
   app, app only when `canChooseAppSource` else `appSourceNote`; `appOptions` = running audio apps, playing first,
   then by name, plus one chosen with the open panel; `selectApp(url:)` refuses Sixfold's own bundle id and bundles
   without an id; mute picker; same device allowed, refusal reason, feedback or double playback warning;
-  `resetAddRouteDraft()`), source switch of a disabled route on the route page (`changeSource`), icons from the
+  `resetAddRouteDraft()`), source switch of an off route on the route page (`changeSource`), icons from the
   bundle URL or `AppLocator` (`NSWorkspace.urlForApplication`, generic icon when not found), tapped device summary
   ("UMC 1820: 8 channels"), no input map editor for app routes, the M2 editors (input map, output map, mode, hold, intensity, bass
   management, test tones), meter rows, counters incl. restarts, last interruption, limiter engagements, max
   reduction, lookahead. Output map, bass management and test tones live on the output page; the route page
   shows `routeOutputSummary` ("USB Interface: channels 3-8") and `selectRouteOutput()` jumps there. The
-  bass-management note shows while an enabled route on the output passes through.
-- App (`Sources/SixfoldApp`): `MenuBarExtra` (`MenuContentView`: route rows, "Settings...", soak log, "Quit") plus a
-  `Window` scene id `settings` (`SettingsWindowView`, `NavigationSplitView`: sidebar Routes and Outputs,
-  `RouteDetailView`, `OutputDetailView`, shared editors in `Editors.swift`). `SixfoldMain` picks the App type: macOS
+  bass-management note shows while a running route on the output passes through.
+- App (`Sources/SixfoldApp`): `MenuBarExtra` (`MenuContentView`: route rows, "Settings...", soak log, "Open at
+  login", "Quit") plus a `Window` scene id `settings` (`SettingsWindowView`, `NavigationSplitView`: sidebar General,
+  Routes and Outputs, `GeneralDetailView` (also holds `AutostartControls`, reused by the menu), `RouteDetailView`,
+  `OutputDetailView`, shared editors in `Editors.swift`). `AppDelegate` owns `AppComposition` and calls its
+  `shutdown()` in `applicationWillTerminate` (logout bypasses the menu Quit). `SixfoldMain` picks the App type: macOS
   15+ uses `.defaultLaunchBehavior(.suppressed)` and `.restorationBehavior(.disabled)`; on macOS 14 the window
   closes itself on appear unless `SettingsWindowPresenter.open` requested it. The presenter calls `openWindow` and
   `NSApp.activate()` (an agent app's window would stay behind). `AppComposition` injects
@@ -95,5 +117,5 @@ Kit log: `os` `Logger` subsystem `dev.sixfold.kit`, category `taps` (failed tap 
   calls `controller.start()`. The capture hint button opens `PrivacySettings.audioCaptureURL` with `NSWorkspace`.
   `Info.plist` has `NSAudioCaptureUsageDescription` (en/de in `Support/*.lproj/InfoPlist.strings`). `AppDelegate` returns false from
   `applicationShouldTerminateAfterLastWindowClosed`, so closing the window keeps the app running.
-- Soak CSV (`CsvSoakLogger`): one file per logging session, one row per enabled route; columns and row rules in
+- Soak CSV (`CsvSoakLogger`): one file per logging session, one row per running route; columns and row rules in
   `Sources/SixfoldEngine/CLAUDE.md` > Diagnostics and soak log.

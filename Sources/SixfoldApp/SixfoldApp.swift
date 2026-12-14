@@ -17,12 +17,11 @@ enum SixfoldMain {
 @available(macOS 15, *)
 struct SixfoldApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @State private var app = AppComposition()
 
     var body: some Scene {
         AppScenes(
-            app: app,
-            settingsWindow: app.settingsWindow()
+            app: appDelegate.app,
+            settingsWindow: appDelegate.app.settingsWindow()
                 .defaultLaunchBehavior(.suppressed)
                 .restorationBehavior(.disabled)
         )
@@ -31,10 +30,9 @@ struct SixfoldApp: App {
 
 struct LegacySixfoldApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @State private var app = AppComposition()
 
     var body: some Scene {
-        AppScenes(app: app, settingsWindow: app.settingsWindow())
+        AppScenes(app: appDelegate.app, settingsWindow: appDelegate.app.settingsWindow())
     }
 }
 
@@ -43,6 +41,7 @@ final class AppComposition {
     let menu: MenuModel
     let settings: SettingsWindowModel
     let presenter = SettingsWindowPresenter()
+    private let controller: RoutesController
 
     init() {
         let clock = SystemClock()
@@ -67,10 +66,16 @@ final class AppComposition {
             ),
             retryScheduler: TimerScheduler()
         )
-        menu = MenuModel(controller: controller, l10n: l10n)
-        settings = SettingsWindowModel(controller: controller, l10n: l10n)
+        let autostart = AutostartModel(loginItem: ServiceManagementLoginItem())
+        self.controller = controller
+        menu = MenuModel(controller: controller, autostart: autostart, l10n: l10n)
+        settings = SettingsWindowModel(controller: controller, autostart: autostart, l10n: l10n)
         controller.start()
         Task { await controller.observeCatalogChanges() }
+    }
+
+    func shutdown() {
+        controller.shutdown()
     }
 
     private static func appCaptureServices() -> (AppProcessCatalog, ProcessTapSystem) {
@@ -100,7 +105,7 @@ struct AppScenes<SettingsWindow: Scene>: Scene {
                 NSApplication.shared.terminate(nil)
             }
         } label: {
-            Image(systemName: app.menu.hasEnabledRoutes ? "hifispeaker.2.fill" : "hifispeaker.2")
+            Image(systemName: app.menu.hasRunningRoutes ? "hifispeaker.2.fill" : "hifispeaker.2")
                 .accessibilityLabel(app.menu.l10n(.appName))
         }
         .menuBarExtraStyle(.window)

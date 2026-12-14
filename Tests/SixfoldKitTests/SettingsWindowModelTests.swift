@@ -487,3 +487,109 @@ import Testing
         #expect(window.routeOutputSummary == nil)
     }
 }
+
+@MainActor
+@Suite struct SettingsWindowGeneralTests {
+    let harness = Harness()
+
+    var controller: RoutesController { harness.controller }
+
+    @Test func generalPageShowsTheAutostartToggle() {
+        let window = harness.makeWindow()
+
+        #expect(window.autostart.label == "Open at login")
+        #expect(!window.autostart.isOn)
+        #expect(window.autostart.canToggle)
+        #expect(window.autostart.hintText == nil)
+        #expect(window.autostart.errorText == nil)
+    }
+
+    @Test func requiresApprovalShowsHintAndLoginItemsButton() {
+        harness.loginItem.status = .requiresApproval
+        let window = harness.makeWindow()
+        window.refreshAutostart()
+
+        #expect(window.autostart.isOn)
+        #expect(window.autostart.hintText == "Allow Sixfold in System Settings > General > Login Items.")
+        #expect(window.autostart.opensLoginItems)
+
+        window.openLoginItems()
+        #expect(harness.loginItem.settingsOpened == 1)
+    }
+
+    @Test func enabledShowsNoHint() {
+        harness.loginItem.status = .enabled
+        let window = harness.makeWindow()
+        window.refreshAutostart()
+
+        #expect(window.autostart.isOn)
+        #expect(window.autostart.hintText == nil)
+        #expect(!window.autostart.opensLoginItems)
+    }
+
+    @Test func unavailableDisablesTheToggleWithItsText() {
+        harness.loginItem.status = .unavailable
+        let window = harness.makeWindow()
+        window.refreshAutostart()
+
+        #expect(!window.autostart.canToggle)
+        #expect(window.autostart.hintText == "Open at login is not available for this copy of Sixfold.")
+    }
+
+    @Test func togglingOnRegistersOnceAndAFailureShowsTheError() {
+        let window = harness.makeWindow()
+        harness.loginItem.registerFails = true
+
+        window.setAutostart(true)
+
+        #expect(harness.loginItem.registerCalls == 1)
+        #expect(window.autostart.errorText == "Could not add Sixfold to the login items.")
+        #expect(!window.autostart.isOn)
+
+        harness.loginItem.registerFails = false
+        window.setAutostart(true)
+
+        #expect(window.autostart.errorText == nil)
+        #expect(window.autostart.isOn)
+    }
+
+    @Test func germanTexts() {
+        harness.loginItem.status = .requiresApproval
+        let window = harness.makeWindow(l10n: Fixtures.german)
+        window.refreshAutostart()
+
+        #expect(window.autostart.label == "Beim Anmelden starten")
+        #expect(window.autostart.hintText == "Erlaube Sixfold in Systemeinstellungen > Allgemein > Anmeldeobjekte.")
+        #expect(window.autostart.openLoginItemsLabel == "Anmeldeobjekte \u{00F6}ffnen")
+    }
+
+    @Test func generalSelectionSurvivesARouteRemovalAndPollsNoMeters() async {
+        harness.addRoutes(Fixtures.loopbackToHdmi, Fixtures.usbToHdmi)
+        await controller.enable(Fixtures.loopbackToHdmi)
+        let window = harness.makeWindow()
+        window.setVisible(true)
+        window.select(.route(Fixtures.loopbackToHdmi))
+        #expect(controller.meterTarget == .route(Fixtures.loopbackToHdmi))
+
+        window.select(.general)
+        #expect(controller.meterTarget == nil)
+        #expect(!harness.meterScheduler.isRunning)
+
+        window.removeRoute(Fixtures.loopbackToHdmi)
+
+        #expect(window.selection == .general)
+        #expect(controller.routes.map(\.key) == [Fixtures.usbToHdmi])
+        #expect(window.selectedRouteKey == nil)
+        #expect(window.selectedOutputUID == nil)
+    }
+
+    @Test func removingAnUnselectedRouteKeepsTheSelectedRoute() {
+        harness.addRoutes(Fixtures.loopbackToHdmi, Fixtures.usbToHdmi)
+        let window = harness.makeWindow()
+        window.select(.route(Fixtures.usbToHdmi))
+
+        window.removeRoute(Fixtures.loopbackToHdmi)
+
+        #expect(window.selection == .route(Fixtures.usbToHdmi))
+    }
+}

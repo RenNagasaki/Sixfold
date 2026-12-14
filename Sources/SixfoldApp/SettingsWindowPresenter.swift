@@ -17,8 +17,15 @@ final class SettingsWindowPresenter {
     }
 }
 
+/// Owns the composition so that every termination, logout included, shuts the routes down.
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    let app = AppComposition()
+
+    func applicationWillTerminate(_ notification: Notification) {
+        app.shutdown()
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
     }

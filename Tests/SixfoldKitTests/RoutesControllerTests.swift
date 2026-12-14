@@ -119,7 +119,7 @@ import Testing
         #expect(controller.routeMessages[Fixtures.loopbackToUsb] == .outputMap(.outOfRange(.leftSurround, channel: 6, available: 6)))
     }
 
-    @Test func anAbsentDeviceBlocksEnableWithTheDeviceHint() async {
+    @Test func anAbsentDeviceLetsTheRouteWaitWithTheDeviceHint() async {
         harness.addRoutes(Fixtures.loopbackToUsb)
         harness.catalog.devices = [Fixtures.loopback, Fixtures.hdmi]
 
@@ -128,16 +128,19 @@ import Testing
         #expect(engine.addCalls.isEmpty)
         #expect(controller.routeMessages[Fixtures.loopbackToUsb] == .deviceUnavailable)
         #expect(controller.devices == [Fixtures.loopback, Fixtures.hdmi])
+        #expect(controller.isEnabled(Fixtures.loopbackToUsb))
+        #expect(!controller.isRunning(Fixtures.loopbackToUsb))
     }
 
-    @Test func anEngineErrorOnAddShowsTheErrorAndLeavesTheRouteOff() async {
+    @Test func anEngineErrorOnAddShowsTheErrorAndLeavesTheRouteOnAndWaiting() async {
         harness.addRoutes(Fixtures.loopbackToUsb)
         engine.addError = .deviceStartFailed
 
         await controller.enable(Fixtures.loopbackToUsb)
 
         #expect(controller.routeMessages[Fixtures.loopbackToUsb] == .engine(.deviceStartFailed))
-        #expect(!controller.isEnabled(Fixtures.loopbackToUsb))
+        #expect(controller.isEnabled(Fixtures.loopbackToUsb))
+        #expect(!controller.isRunning(Fixtures.loopbackToUsb))
         #expect(!harness.statsScheduler.isRunning)
     }
 

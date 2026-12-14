@@ -13,9 +13,11 @@ public enum RouteSource: Equatable, Sendable {
     case app(bundleID: String, name: String)
 }
 
-/// Owns the route list and the engine routes of every enabled route. The engine restarts routes by itself;
-/// the controller only adds, removes, configures and polls them. App routes additionally own a process tap: every
-/// tap change runs on the route's operation chain (one operation at a time per route, other routes independent).
+/// Owns the route list and the engine routes of every running route. A route is on (persisted user toggle) and
+/// runs once it has an engine route; an on route that cannot start yet waits and is retried on every trigger. The
+/// engine restarts running routes by itself; the controller only adds, removes, configures and polls them. App routes
+/// additionally own a process tap: every tap change runs on the route's operation chain (one operation at a time per
+/// route, other routes independent).
 @Observable
 @MainActor
 public final class RoutesController {
@@ -36,7 +38,7 @@ public final class RoutesController {
 
     public private(set) var settings: SixfoldSettings
     public private(set) var devices: [AudioDevice] = []
-    /// Engine id per enabled route; a route is enabled exactly while it has an id.
+    /// Engine id per running route; a route runs exactly while it has an id.
     public private(set) var routeIDs: [RouteKey: RouteID] = [:]
     public private(set) var routeStats: [RouteKey: RouteStats] = [:]
     public private(set) var outputStats: [String: OutputStats] = [:]
@@ -51,11 +53,11 @@ public final class RoutesController {
     public private(set) var outputMeters = RoutesController.silent(OutputChannel.allCases.count)
     /// Running apps with audio processes, as the process catalog last reported them.
     public private(set) var audioApps: [AudioApp] = []
-    /// False below macOS 14.4: app routes cannot be enabled there.
+    /// False below macOS 14.4: app routes cannot start there.
     public let appRoutesSupported: Bool
-    /// Enabled app routes whose app runs no output while the engine gets no callbacks.
+    /// Running app routes whose app runs no output while the engine gets no callbacks.
     public private(set) var pausedAppRoutes: Set<RouteKey> = []
-    /// Enabled app routes showing the audio capture hint; their taps keep the app playing meanwhile.
+    /// Running app routes showing the audio capture hint; their taps keep the app playing meanwhile.
     public private(set) var captureMissingRoutes: Set<RouteKey> = []
     // The catalog can still list an app whose last build found its process gone.
     private var processGoneRoutes: Set<RouteKey> = []
@@ -82,12 +84,20 @@ public final class RoutesController {
     @ObservationIgnored private var observers: [Task<Void, Never>] = []
     @ObservationIgnored private var started = false
     @ObservationIgnored private var seenProbeState: CaptureProbeState?
-    /// The input map the engine route of each enabled app route has, so a build only sets a changed map.
+    @ObservationIgnored private var probeObserver: Task<Void, Never>?
+    @ObservationIgnored private var isShutDown = false
+    /// On device routes that get one microphone request when undetermined: switched on by the user or restored.
+    @ObservationIgnored private var requestOwed: Set<RouteKey> = []
+    /// The one microphone request in flight, shared by every owed route.
+    @ObservationIgnored private var permissionRequest: Task<Void, Never>?
+    /// Owed routes that waited for the request in flight, also those switched on while it ran.
+    @ObservationIgnored private var requestJoined: Set<RouteKey> = []
+    /// The input map the engine route of each running app route has, so a build only sets a changed map.
     @ObservationIgnored private var engineInputMaps: [RouteKey: InputChannelMap] = [:]
     @ObservationIgnored private var captureTracks: [RouteKey: CaptureTrack] = [:]
     @ObservationIgnored private var outputSince: [RouteKey: Date] = [:]
 
-    /// Audio capture heuristic of one enabled app route with a built tap.
+    /// Audio capture heuristic of one running app route with a built tap.
     private struct CaptureTrack {
         var builtAt: Date
         var signalCycles: UInt64
@@ -130,19 +140,25 @@ public final class RoutesController {
         refreshDevices(catalog.devices)
         for route in settings.routes {
             register(route.key)
+            if route.enabled, !route.key.isApp {
+                requestOwed.insert(route.key)
+            }
         }
     }
 
-    /// Starts the launch capture probe and the observation of tap events and the app list. Call once.
+    /// Starts the launch capture probe, the observation of tap events and the app list, and the routes that are
+    /// on. Call once.
     public func start() {
         guard !started else { return }
         started = true
         if let probe = tapManager.startCaptureProbe() {
-            observers.append(Task { [weak self] in
+            let observer = Task { [weak self] in
                 await probe.value
                 self?.noteProbeState()
                 self?.updateRetryTimer()
-            })
+            }
+            probeObserver = observer
+            observers.append(observer)
         }
         let events = tapManager.events
         let changes = appCatalog.changes
@@ -158,24 +174,41 @@ public final class RoutesController {
         })
         noteProbeState()
         updateRetryTimer()
+        startWaitingRoutes()
+        updateActivity()
     }
 
     // MARK: Queries
 
     public var routes: [RouteDefinition] { settings.routes }
     public var outputUIDs: [String] { settings.outputUIDs }
-    public var hasEnabledRoutes: Bool { !routeIDs.isEmpty }
+    public var hasRunningRoutes: Bool { !routeIDs.isEmpty }
 
-    /// Enabled routes in route list order.
-    public var enabledKeys: [RouteKey] {
+    /// Running routes in route list order.
+    public var runningKeys: [RouteKey] {
         settings.routes.map(\.key).filter { routeIDs[$0] != nil }
     }
 
+    /// The user's toggle: on, whether the route runs or waits.
     public func isEnabled(_ key: RouteKey) -> Bool {
+        settings.route(key)?.enabled == true
+    }
+
+    public func isRunning(_ key: RouteKey) -> Bool {
         routeIDs[key] != nil
     }
 
-    /// True while any route on the output is enabled.
+    /// Why an on route has no engine route yet; nil while off or running. Follows the order of the start attempt.
+    public func startWait(for key: RouteKey) -> RouteStartWait? {
+        guard isEnabled(key), !isRunning(key) else { return nil }
+        if captureProbe == .pending { return .capturePermission }
+        if key.isApp, !appRoutesSupported { return .blocked }
+        if !key.isApp, inputDevice(uid: key.inputUID) == nil { return .device(displayName(uid: key.inputUID)) }
+        if outputDevice(uid: key.outputUID) == nil { return .device(displayName(uid: key.outputUID)) }
+        return .blocked
+    }
+
+    /// True while any route on the output runs.
     public func isOutputActive(_ uid: String) -> Bool {
         routeIDs.keys.contains { $0.outputUID == uid }
     }
@@ -289,19 +322,19 @@ public final class RoutesController {
         return tappedDeviceUID(for: key) == key.outputUID
     }
 
-    /// A `.keepPlaying` route whose app another enabled route taps with `.muteWhileRouted` (any muting tap mutes it).
+    /// A `.keepPlaying` route whose app another running route taps with `.muteWhileRouted` (any muting tap mutes it).
     public func isMutedByOtherRoute(_ key: RouteKey) -> Bool {
         guard let bundleID = key.appBundleID, preferences(for: key).appOutput == .keepPlaying else { return false }
-        return enabledKeys.contains { other in
+        return runningKeys.contains { other in
             other != key && other.appBundleID == bundleID && preferences(for: other).appOutput == .muteWhileRouted
         }
     }
 
-    /// Why an enabled app route does not play yet: audio capture permission > app absent > (engine waits for a
-    /// device or format) > app paused. Nil for device routes and disabled routes.
+    /// Why a running app route does not play yet: audio capture permission > app absent > (engine waits for a
+    /// device or format) > app paused. Nil for device routes and routes that do not run.
     public func appWait(for key: RouteKey) -> AppRouteWait? {
         _ = tapRevision
-        guard let bundleID = key.appBundleID, isEnabled(key) else { return nil }
+        guard let bundleID = key.appBundleID, isRunning(key) else { return nil }
         let tapping = tapInfo(for: key) != nil
         if !tapping, tapManager.captureProbe == .pending || tapManager.captureProbe == .needsProbe {
             return .capturePermission
@@ -331,8 +364,8 @@ public final class RoutesController {
         outputDevice(uid: uid).flatMap { outputPreferences(for: uid).outputMap.problem(outputChannels: $0.outputChannels) }
     }
 
-    /// Why a disabled route cannot be enabled right now, nil when it can. While a capture probe runs, its prompt may
-    /// be open, and the HAL then blocks starting any device of this process, device routes included.
+    /// Why an off route could not start right now, nil when it could; the hint of an off row. While a capture probe
+    /// runs, its prompt may be open, and the HAL then blocks starting any device of this process, device routes included.
     public func enableBlocker(for key: RouteKey) -> StatusMessage? {
         if key.isApp {
             guard appRoutesSupported else { return .appRoutesUnavailable }
@@ -348,8 +381,18 @@ public final class RoutesController {
         return nil
     }
 
+    /// An off route can be switched on unless its map does not fit its present devices; an absent device or a
+    /// pending probe only makes it wait.
     public func canEnable(_ key: RouteKey) -> Bool {
-        settings.route(key) != nil && !isEnabled(key) && enableBlocker(for: key) == nil
+        settings.route(key) != nil && !isEnabled(key) && mapProblem(for: key) == nil
+    }
+
+    /// Input or output map problem, checked only while every device of the route is present.
+    private func mapProblem(for key: RouteKey) -> StatusMessage? {
+        guard key.isApp || inputDevice(uid: key.inputUID) != nil, outputDevice(uid: key.outputUID) != nil else { return nil }
+        if let problem = inputMapProblem(for: key) { return .inputMap(problem) }
+        if let problem = outputMapProblem(for: key.outputUID) { return .outputMap(problem) }
+        return nil
     }
 
     /// Devices and input map change only while the route is off.
@@ -357,7 +400,7 @@ public final class RoutesController {
         settings.route(key) != nil && !isEnabled(key)
     }
 
-    /// The output map changes only while every route on the output is off.
+    /// The output map changes only while no route on the output runs.
     public func canEditOutputMap(_ uid: String) -> Bool {
         !isOutputActive(uid)
     }
@@ -372,62 +415,73 @@ public final class RoutesController {
         }
     }
 
+    /// Switches the route on (persisted) and tries to start it; it waits while a transient cause blocks it. Refused
+    /// with the message while its map does not fit its present devices. Returns after a microphone request it joined.
     public func enable(_ key: RouteKey) async {
         guard settings.route(key) != nil, !isEnabled(key) else { return }
-        routeMessages[key] = nil
-        if !key.isApp {
-            guard await permissionGranted(for: key) else { return }
-            guard settings.route(key) != nil, !isEnabled(key) else { return }
-        }
         refreshDevices(catalog.devices)
-        if let blocker = enableBlocker(for: key) {
-            routeMessages[key] = blocker
+        if let problem = mapProblem(for: key) {
+            routeMessages[key] = problem
             return
         }
-        let routePreferences = preferences(for: key)
-        let output = outputPreferences(for: key.outputUID)
-        var config = RouteConfig.defaults
-        config.inputMap = inputMap(for: key)
-        config.outputMap = output.outputMap.channels
-        config.intensity = routePreferences.intensity
-        config.mode = routePreferences.mode
-        config.detectHoldSec = routePreferences.detectHold
-        config.smallSpeakers = output.smallSpeakers
-        config.crossoverHz = output.crossoverHz
-        config.lfeGainDb = output.lfeGainDb
-        let inputUID = key.appBundleID.map { TapAggregateUID.route(bundleID: $0, outputUID: key.outputUID) } ?? key.inputUID
-        let id: RouteID
-        do {
-            id = try engine.addRoute(config, inputUID: inputUID, outputUID: key.outputUID)
-        } catch {
-            routeMessages[key] = .engine(error)
-            return
+        routeMessages[key] = nil
+        settings.setEnabled(true, for: key)
+        persist()
+        if !key.isApp {
+            requestOwed.insert(key)
         }
-        if !isOutputActive(key.outputUID) {
-            testTones[key.outputUID] = nil
+        attemptStart(key)
+        updateActivity()
+        await awaitPermissionRequest()
+    }
+
+    /// Switches the route off (persisted) and removes its engine route.
+    public func disable(_ key: RouteKey) {
+        if isEnabled(key) {
+            settings.setEnabled(false, for: key)
+            persist()
         }
-        routeIDs[key] = id
-        var stats = RouteStats()
-        stats.state = .priming
-        routeStats[key] = stats
-        activity.begin()
-        if !statsScheduler.isRunning {
-            statsScheduler.start(every: Self.statsInterval) { [weak self] in
-                self?.pollStats()
-            }
+        if let message = routeMessages[key], Self.isStartWait(message) {
+            routeMessages[key] = nil
         }
-        if key.isApp {
-            engineInputMaps[key] = config.inputMap
-            updateOutputTracking(key, now: clock.now)
-            if let bundleID = key.appBundleID, runningApp(bundleID: bundleID) != nil {
-                enqueue(key) { await $0.runBuild(key) }
-            }
-            updateRetryTimer()
+        requestOwed.remove(key)
+        stopEngineRoute(key)
+        updateActivity()
+    }
+
+    /// Removes every engine route, each with its own fade: the engine may never be destroyed before exit. The
+    /// toggles stay on for the next launch. Does not wait for tap teardowns: taps and tap aggregates are private
+    /// and die with the process.
+    public func shutdown() {
+        isShutDown = true
+        for key in Array(routeIDs.keys) {
+            stopEngineRoute(key)
+        }
+        for observer in observers {
+            observer.cancel()
+        }
+        observers = []
+        retryScheduler.stop()
+        setMeterTarget(nil)
+        soakLogger.disable()
+        soakLogURL = nil
+        updateActivity()
+    }
+
+    /// Waits for the shared microphone request and the launch probe, each with its follow-up start pass (tests).
+    func awaitPendingStarts() async {
+        await probeObserver?.value
+        await awaitPermissionRequest()
+    }
+
+    private func awaitPermissionRequest() async {
+        while let request = permissionRequest {
+            await request.value
         }
     }
 
     /// Removes the engine route at once (fade); an app route's teardown follows on its chain.
-    public func disable(_ key: RouteKey) {
+    private func stopEngineRoute(_ key: RouteKey) {
         guard let id = routeIDs.removeValue(forKey: key) else { return }
         do {
             try engine.removeRoute(id)
@@ -448,24 +502,139 @@ public final class RoutesController {
         }
         if routeIDs.isEmpty {
             statsScheduler.stop()
+        }
+    }
+
+    /// Messages of a route that waits to start; a user disable drops them.
+    private static func isStartWait(_ message: StatusMessage) -> Bool {
+        switch message {
+        case .deviceUnavailable, .capturePermissionPending, .appRoutesUnavailable, .microphoneDenied, .engine: true
+        default: false
+        }
+    }
+
+    /// Holds App Nap off while any route is on: a route waiting at login must see device events promptly.
+    private func updateActivity() {
+        if !isShutDown, settings.routes.contains(where: \.enabled) {
+            activity.begin()
+        } else {
             activity.end()
         }
     }
 
-    /// Removes every engine route, each with its own fade: the engine may never be destroyed before exit.
-    /// Does not wait for tap teardowns: taps and tap aggregates are private and die with the process.
-    public func shutdown() {
-        for key in Array(routeIDs.keys) {
-            disable(key)
+    // MARK: Starting routes
+
+    /// Every on route in route list order; each attempt re-checks shut down, on and running.
+    private func startWaitingRoutes() {
+        for route in settings.routes where route.enabled {
+            attemptStart(route.key)
         }
-        for observer in observers {
-            observer.cancel()
+    }
+
+    /// One start attempt of an on route that does not run. Each early return replaces an older waiting message with
+    /// the current cause; a map problem switches the route off.
+    private func attemptStart(_ key: RouteKey) {
+        guard !isShutDown, isEnabled(key), !isRunning(key) else { return }
+        refreshDevices(catalog.devices)
+        if tapManager.captureProbe == .pending {
+            routeMessages[key] = .capturePermissionPending
+            return
         }
-        observers = []
-        retryScheduler.stop()
-        setMeterTarget(nil)
-        soakLogger.disable()
-        soakLogURL = nil
+        if key.isApp, !appRoutesSupported {
+            routeMessages[key] = .appRoutesUnavailable
+            return
+        }
+        guard key.isApp || inputDevice(uid: key.inputUID) != nil, outputDevice(uid: key.outputUID) != nil else {
+            routeMessages[key] = .deviceUnavailable
+            return
+        }
+        if let problem = mapProblem(for: key) {
+            settings.setEnabled(false, for: key)
+            persist()
+            routeMessages[key] = problem
+            requestOwed.remove(key)
+            updateActivity()
+            return
+        }
+        if !key.isApp {
+            switch permission.status {
+            case .granted:
+                requestOwed.remove(key)
+            case .denied:
+                routeMessages[key] = .microphoneDenied
+                requestOwed.remove(key)
+                return
+            case .undetermined:
+                guard requestOwed.contains(key) else {
+                    // A request was answered, yet the status stayed undetermined.
+                    routeMessages[key] = .microphoneDenied
+                    return
+                }
+                if let message = routeMessages[key], Self.isStartWait(message) {
+                    routeMessages[key] = nil
+                }
+                requestJoined.insert(key)
+                requestPermission()
+                return
+            }
+        }
+        addEngineRoute(key)
+    }
+
+    /// One request for every owed route; every route that joined it is settled by its answer.
+    private func requestPermission() {
+        guard permissionRequest == nil else { return }
+        permissionRequest = Task { [weak self] in
+            guard let self else { return }
+            _ = await self.permission.request()
+            self.permissionRequest = nil
+            self.requestOwed.subtract(self.requestJoined)
+            self.requestJoined = []
+            self.startWaitingRoutes()
+        }
+    }
+
+    private func addEngineRoute(_ key: RouteKey) {
+        let routePreferences = preferences(for: key)
+        let output = outputPreferences(for: key.outputUID)
+        var config = RouteConfig.defaults
+        config.inputMap = inputMap(for: key)
+        config.outputMap = output.outputMap.channels
+        config.intensity = routePreferences.intensity
+        config.mode = routePreferences.mode
+        config.detectHoldSec = routePreferences.detectHold
+        config.smallSpeakers = output.smallSpeakers
+        config.crossoverHz = output.crossoverHz
+        config.lfeGainDb = output.lfeGainDb
+        let inputUID = key.appBundleID.map { TapAggregateUID.route(bundleID: $0, outputUID: key.outputUID) } ?? key.inputUID
+        let id: RouteID
+        do {
+            id = try engine.addRoute(config, inputUID: inputUID, outputUID: key.outputUID)
+        } catch {
+            routeMessages[key] = .engine(error)
+            return
+        }
+        routeMessages[key] = nil
+        if !isOutputActive(key.outputUID) {
+            testTones[key.outputUID] = nil
+        }
+        routeIDs[key] = id
+        var stats = RouteStats()
+        stats.state = .priming
+        routeStats[key] = stats
+        if !statsScheduler.isRunning {
+            statsScheduler.start(every: Self.statsInterval) { [weak self] in
+                self?.pollStats()
+            }
+        }
+        if key.isApp {
+            engineInputMaps[key] = config.inputMap
+            updateOutputTracking(key, now: clock.now)
+            if let bundleID = key.appBundleID, runningApp(bundleID: bundleID) != nil {
+                enqueue(key) { await $0.runBuild(key) }
+            }
+            updateRetryTimer()
+        }
     }
 
     // MARK: Route list
@@ -487,23 +656,25 @@ public final class RoutesController {
     }
 
     public func removeRoute(_ key: RouteKey) {
-        disable(key)
+        stopEngineRoute(key)
         settings.removeRoute(key)
         routeMessages[key] = nil
+        requestOwed.remove(key)
         if meterTarget == .route(key) {
             setMeterTarget(nil)
         }
         persist()
+        updateActivity()
         unregisterAfterPendingOperations(key)
     }
 
-    /// Changes the devices of a disabled route; returns the new key, or nil when refused.
+    /// Changes the devices of an off route; returns the new key, or nil when refused.
     @discardableResult
     public func changeDevices(of key: RouteKey, inputUID: String, outputUID: String) -> RouteKey? {
         replace(key, with: definition(for: RouteKey(inputUID: inputUID, outputUID: outputUID)))
     }
 
-    /// Switches a disabled route between a device and an app source, keeping its output; nil when refused.
+    /// Switches an off route between a device and an app source, keeping its output; nil when refused.
     @discardableResult
     public func changeSource(of key: RouteKey, to source: RouteSource) -> RouteKey? {
         switch source {
@@ -573,12 +744,12 @@ public final class RoutesController {
         }
     }
 
-    /// Persists the mute choice; an enabled route changes its tap in place on its chain (the capture hint keeps the
-    /// app playing until signal arrives), a disabled one only the registration.
+    /// Persists the mute choice; a running route changes its tap in place on its chain (the capture hint keeps the
+    /// app playing until signal arrives), one that does not run only the registration.
     public func setAppOutput(_ behavior: AppOutputBehavior, for key: RouteKey) {
         guard let bundleID = key.appBundleID, settings.route(key) != nil else { return }
         updatePreferences(key) { $0.appOutput = behavior }
-        if isEnabled(key) {
+        if isRunning(key) {
             enqueueMuteUpdate(key)
         } else {
             tapManager.register(key: key, bundleID: bundleID, mute: behavior)
@@ -617,7 +788,7 @@ public final class RoutesController {
         applyBassManagement(uid)
     }
 
-    /// Only while a route on the output is enabled: the test tone lives in the engine's output and ends with it.
+    /// Only while a route on the output runs: the test tone lives in the engine's output and ends with it.
     public func setTestTone(_ channel: OutputChannel?, for uid: String) {
         guard isOutputActive(uid) else { return }
         if performGeneral({ () throws(EngineError) in try engine.setTestTone(outputUID: uid, channel) }) {
@@ -639,7 +810,7 @@ public final class RoutesController {
 
     public func pollStats() {
         let now = clock.now
-        for key in enabledKeys {
+        for key in runningKeys {
             guard let id = routeIDs[key] else { continue }
             let previous = routeStats[key]
             do {
@@ -659,7 +830,7 @@ public final class RoutesController {
                 message = .engine(error)
             }
         }
-        if permission.status == .denied, enabledKeys.contains(where: { !$0.isApp }) {
+        if permission.status == .denied, runningKeys.contains(where: { !$0.isApp }) {
             message = .microphoneDenied
         }
         do {
@@ -708,9 +879,14 @@ public final class RoutesController {
 
     // MARK: Devices
 
+    /// Every device list starts the routes waiting for it; one pass right after subscribing catches a change
+    /// between `init` and the subscription.
     public func observeCatalogChanges() async {
-        for await list in catalog.changes {
+        let changes = catalog.changes
+        startWaitingRoutes()
+        for await list in changes {
             refreshDevices(list)
+            startWaitingRoutes()
         }
     }
 
@@ -746,7 +922,7 @@ public final class RoutesController {
     }
 
     private var soakRows: [SoakRow] {
-        enabledKeys.map { SoakRow(key: $0, stats: stats(for: $0), output: outputStats(for: $0.outputUID)) }
+        runningKeys.map { SoakRow(key: $0, stats: stats(for: $0), output: outputStats(for: $0.outputUID)) }
     }
 
     // MARK: Tap operations
@@ -784,11 +960,11 @@ public final class RoutesController {
         }
     }
 
-    /// A new app list: output tracking, then a build for every enabled app route that lacks its tap.
+    /// A new app list: output tracking, then a build for every running app route that lacks its tap.
     func appsChanged(_ list: [AudioApp]) {
         audioApps = list
         let now = clock.now
-        for key in enabledKeys where key.isApp {
+        for key in runningKeys where key.isApp {
             updateOutputTracking(key, now: now)
         }
         retryMissingTaps()
@@ -948,7 +1124,7 @@ public final class RoutesController {
 
     /// Only when the chain is idle, so a held build never gets a second one queued behind it.
     private func retryMissingTaps() {
-        for key in enabledKeys {
+        for key in runningKeys {
             guard let bundleID = key.appBundleID, isChainIdle(key), !isTapping(key), runningApp(bundleID: bundleID) != nil
             else { continue }
             enqueue(key) { await $0.runBuild(key) }
@@ -956,7 +1132,7 @@ public final class RoutesController {
     }
 
     private func updateRetryTimer() {
-        let needed = started && (enabledKeys.contains { $0.isApp } || tapManager.captureProbe == .pending)
+        let needed = started && (runningKeys.contains { $0.isApp } || tapManager.captureProbe == .pending)
         if needed, !retryScheduler.isRunning {
             retryScheduler.start(every: Self.tapRetryInterval) { [weak self] in
                 self?.retryTick()
@@ -966,11 +1142,15 @@ public final class RoutesController {
         }
     }
 
+    /// The end of a pending probe (launch probe or a re-probe inside a build) starts the routes waiting for it.
     private func noteProbeState() {
         let state = tapManager.captureProbe
-        if state != seenProbeState {
-            seenProbeState = state
-            tapRevision += 1
+        guard state != seenProbeState else { return }
+        let wasPending = seenProbeState == .pending
+        seenProbeState = state
+        tapRevision += 1
+        if wasPending {
+            startWaitingRoutes()
         }
     }
 
@@ -996,7 +1176,7 @@ public final class RoutesController {
         }
     }
 
-    /// Paused-app status and the audio capture heuristic of one enabled app route at one poll.
+    /// Paused-app status and the audio capture heuristic of one running app route at one poll.
     private func evaluateAppRoute(_ key: RouteKey, stats: RouteStats, previous: RouteStats?, now: Date) {
         guard let bundleID = key.appBundleID else { return }
         updateOutputTracking(key, now: now)
@@ -1046,22 +1226,6 @@ public final class RoutesController {
 
     private func definition(for key: RouteKey) -> RouteDefinition {
         RouteDefinition(key: key, inputName: deviceName(uid: key.inputUID), outputName: deviceName(uid: key.outputUID))
-    }
-
-    private func permissionGranted(for key: RouteKey) async -> Bool {
-        switch permission.status {
-        case .granted:
-            return true
-        case .denied:
-            routeMessages[key] = .microphoneDenied
-            return false
-        case .undetermined:
-            guard await permission.request() else {
-                routeMessages[key] = .microphoneDenied
-                return false
-            }
-            return true
-        }
     }
 
     private func updatePreferences(_ key: RouteKey, _ change: (inout RoutePreferences) -> Void) {

@@ -6,7 +6,7 @@ public struct MenuRouteRow: Identifiable, Equatable, Sendable {
     public let label: String
     public let status: String
     public let isEnabled: Bool
-    /// An enabled route can always be switched off; a disabled one only when nothing blocks it.
+    /// A route that is on can always be switched off; an off one unless its map does not fit its present devices.
     public let canToggle: Bool
     public let toggleLabel: String
     /// The last route message, else why the route cannot be switched on.
@@ -19,16 +19,18 @@ public struct MenuRouteRow: Identifiable, Equatable, Sendable {
     public let noteText: String?
 }
 
-/// The compact menu: one row per route with status and toggle, soak log, settings and quit.
+/// The compact menu: one row per route with status and toggle, soak log, autostart, settings and quit.
 @Observable
 @MainActor
 public final class MenuModel {
     public let l10n: L10n
     public let text: DisplayText
     @ObservationIgnored private let controller: RoutesController
+    @ObservationIgnored private let autostartModel: AutostartModel
 
-    public init(controller: RoutesController, l10n: L10n) {
+    public init(controller: RoutesController, autostart: AutostartModel, l10n: L10n) {
         self.controller = controller
+        autostartModel = autostart
         self.l10n = l10n
         text = DisplayText(l10n: l10n)
     }
@@ -46,7 +48,8 @@ public final class MenuModel {
                     isEnabled: isEnabled,
                     stats: controller.stats(for: key),
                     mode: controller.preferences(for: key).mode,
-                    appWait: controller.appWait(for: key)
+                    appWait: controller.appWait(for: key),
+                    startWait: controller.startWait(for: key)
                 ),
                 isEnabled: isEnabled,
                 canToggle: isEnabled || controller.canEnable(key),
@@ -61,7 +64,7 @@ public final class MenuModel {
 
     public var isEmpty: Bool { controller.routes.isEmpty }
     public var emptyText: String { l10n(.menuEmpty) }
-    public var hasEnabledRoutes: Bool { controller.hasEnabledRoutes }
+    public var hasRunningRoutes: Bool { controller.hasRunningRoutes }
 
     public var messageText: String? {
         controller.message.map(describe)
@@ -82,6 +85,20 @@ public final class MenuModel {
 
     public func setSoakLogging(_ enabled: Bool) {
         controller.setSoakLogging(enabled)
+    }
+
+    public var autostart: AutostartRow { text.autostartRow(autostartModel) }
+
+    public func setAutostart(_ on: Bool) {
+        autostartModel.setOn(on)
+    }
+
+    public func openLoginItems() {
+        autostartModel.openSystemSettings()
+    }
+
+    public func refreshAutostart() {
+        autostartModel.refresh()
     }
 
     public func shutdown() {

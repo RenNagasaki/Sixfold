@@ -43,8 +43,8 @@ portal derives progress and status from the checkboxes.
 - [ ] Per-channel level and delay
 - [ ] Test-signal wizard for speaker setup
 - [ ] Profiles (routes + settings), switch from the menu bar
-- [ ] Autostart at login
-- [ ] Restore the enabled routes on app launch (user toggle persisted; a route whose device is missing waits for it)
+- [x] Autostart at login
+- [x] Restore the enabled routes on app launch (user toggle persisted; a route whose device is missing waits for it)
 - [x] Format detection robust against short sounds (minimum level above -80 dBFS, sustained activity before switching), so notification sounds no longer toggle a stereo route into passthrough
 
 ## M5: Music mode

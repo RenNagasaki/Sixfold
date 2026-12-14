@@ -40,6 +40,7 @@ struct MenuContentView: View {
         }
         .padding(14)
         .frame(width: 360)
+        .onAppear { model.refreshAutostart() }
     }
 
     // A MenuBarExtra window never scrolls by itself; header and footer stay visible, the rows scroll.
@@ -99,6 +100,12 @@ struct MenuContentView: View {
                     .lineLimit(2)
                     .truncationMode(.middle)
             }
+            AutostartControls(
+                row: model.autostart,
+                setOn: { model.setAutostart($0) },
+                openLoginItems: { model.openLoginItems() }
+            )
+            .toggleStyle(.checkbox)
             HStack {
                 Button(l10n(.menuSettings)) { presenter.open(with: openWindow) }
                     .keyboardShortcut(",")

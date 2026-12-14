@@ -37,19 +37,36 @@ public struct RouteKey: Hashable, Codable, Sendable, CustomStringConvertible {
     public var isApp: Bool { appBundleID != nil }
 }
 
-/// A route in the ordered route list, with the device names last seen in the catalog.
+/// A route in the ordered route list, with the device names last seen in the catalog and the user's on/off toggle.
 public struct RouteDefinition: Equatable, Codable, Sendable, Identifiable {
     public var key: RouteKey
     public var inputName: String?
     public var outputName: String?
+    /// Switched on by the user; restored at launch. Decoded only when present, so older JSON loads with every route off.
+    public var enabled: Bool
 
-    public init(key: RouteKey, inputName: String? = nil, outputName: String? = nil) {
+    public init(key: RouteKey, inputName: String? = nil, outputName: String? = nil, enabled: Bool = false) {
         self.key = key
         self.inputName = inputName
         self.outputName = outputName
+        self.enabled = enabled
     }
 
     public var id: RouteKey { key }
+
+    private enum CodingKeys: String, CodingKey {
+        case key, inputName, outputName, enabled
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            key: try container.decode(RouteKey.self, forKey: .key),
+            inputName: try container.decodeIfPresent(String.self, forKey: .inputName),
+            outputName: try container.decodeIfPresent(String.self, forKey: .outputName),
+            enabled: try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        )
+    }
 }
 
 public struct RoutePreferences: Equatable, Codable, Sendable {
@@ -230,13 +247,16 @@ public struct SixfoldSettings: Equatable, Codable, Sendable {
         routes.removeAll { $0.key == key }
     }
 
-    /// Changes the devices or the source of a route in place. Stored preferences of the new key win; otherwise the
-    /// old ones carry over, without the input map when the input changed (also between a device and an app).
+    /// Changes the devices or the source of a route in place; the new route is off. Stored preferences of the new
+    /// key win; otherwise the old ones carry over, without the input map when the input changed (also between a
+    /// device and an app).
     public mutating func replaceRoute(_ key: RouteKey, with route: RouteDefinition) throws(SettingsError) {
         guard let index = routes.firstIndex(where: { $0.key == key }) else { return }
         if let error = validate(route.key, ignoring: key) {
             throw error
         }
+        var route = route
+        route.enabled = false
         routes[index] = route
         if route.key != key, routePreferences[route.key] == nil, var carried = routePreferences[key] {
             if route.key.inputUID != key.inputUID {
@@ -244,6 +264,11 @@ public struct SixfoldSettings: Equatable, Codable, Sendable {
             }
             routePreferences[route.key] = carried
         }
+    }
+
+    public mutating func setEnabled(_ enabled: Bool, for key: RouteKey) {
+        guard let index = routes.firstIndex(where: { $0.key == key }) else { return }
+        routes[index].enabled = enabled
     }
 
     public mutating func updateNames(_ update: (RouteDefinition) -> RouteDefinition) {

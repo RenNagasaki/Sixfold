@@ -6,7 +6,8 @@ Area file: [CLAUDE.md](CLAUDE.md). Root: [CLAUDE.md](../../CLAUDE.md).
 Terms: app route (code) / app source (UI) = a route whose input is one app; tap = the private CATap; tap aggregate
 = the private aggregate device around it; tapped device = the output device the tap reads. macOS 14.4+
 (`#available`); below it the App injects `UnavailableAppProcessCatalog` (no apps) and `UnavailableProcessTapSystem`
-(every call `.unavailable`), and a stored app route shows the 14.4 note as its enable blocker.
+(every call `.unavailable`), and a stored app route switched on waits with status "Waiting" and the 14.4 note,
+never reaching the engine.
 - Process catalog (`AppProcessCatalog.swift`): `AppProcessCatalog` protocol + `CoreAudioAppProcessCatalog`
   (`@MainActor`): `apps: [AudioApp]` (bundle id, name, bundle URL, process object ids incl. helpers,
   `isRunningOutput`, output device UIDs of processes running output) and `changes` (new stream per access). Listens
@@ -52,10 +53,11 @@ Terms: app route (code) / app source (UI) = a route whose input is one app; tap 
   UID that no recorded tap owns before it creates one (the probe likewise for its UID); a late destroy is harmless
   because destroys go by object id. Taps from late creates leak until quit (random UUIDs, no reader, no mute).
 - Operation chain (`RoutesController`): one chain per app route, one tap operation at a time; other routes are
-  independent. Every operation re-validates after each await (route still exists, same source, enabled;
+  independent. Every operation re-validates after each await (route still exists, same source, running;
   `routeIDs[key]` read fresh) and stops otherwise; `.routeNotFound` from a chained engine call is ignored. The
   `tapManager.events` loop only enqueues. Disable, remove, source change and `shutdown` are synchronous: engine
-  `removeRoute` at once (fade), teardown and `unregister` enqueued on the chain (`shutdown` does not wait). Enable:
+  `removeRoute` at once (fade), teardown and `unregister` enqueued on the chain (`shutdown` does not wait). Enable (only once the route is on and `attemptStart` finds no
+  waiting cause: probe pending, below 14.4, output absent, the last shown as "Waiting for <output>"):
   `addRoute` with the tap aggregate UID and the planned map first (enabled at once, engine waits in
   `WAITING_DEVICE`), then `build` on the chain when the app has processes. Rebuild: teardown -> `setInputMap`
   (before the new device exists; often takes the engine rebuild path and ends `WAITING_DEVICE`) -> build; the new
@@ -68,7 +70,7 @@ Terms: app route (code) / app source (UI) = a route whose input is one app; tap 
   `AudioDeviceCreateIOProcID` on a tap aggregate and blocks that thread until answered; the engine creates IOProcs
   on its control queue, which the main actor calls synchronously. So `start()` runs `startCaptureProbe()` on every
   launch (14.4+): a private empty-process tap on the default output in `sixfold.apptap:probe`, IOProc created,
-  started, stopped, all destroyed. While it is pending EVERY route enable is blocked ("Waiting for audio capture
+  started, stopped, all destroyed. While it is pending NO route starts (on routes wait with "Waiting for audio capture
   permission"): with the prompt open the HAL blocks starting any device of this process (manual test 2026-12-12).
   Done when it returns without error in < 50 s (`probeTimeout`; >= 50 s = the prompt timed out); an error or the
   timeout gives `.needsProbe`, and the next `build` probes again first (route shows the permission wait). The
@@ -80,10 +82,10 @@ Terms: app route (code) / app source (UI) = a route whose input is one app; tap 
   hint shows the tap is set to `.keepPlaying` in place (once, not per poll) and every build uses it; and the tap is
   rebuilt every 5 s (`captureRebuildInterval`, chain idle only), because a tap built while denied stays silent
   after a grant while a fresh one delivers at once (no relaunch). Each such rebuild counts as an engine restart.
-- Statuses (`appWait`): waiting for audio capture permission > "Waiting for <app>" > engine device/format wait >
+- Statuses (`appWait`, only while the route runs; an on route that does not run shows its `RouteStartWait`): waiting for audio capture permission > "Waiting for <app>" > engine device/format wait >
   "Waiting for <app> to play" (`PRIMING`/`RUNNING`, flat `input_callbacks`, app runs no output: a tap on a paused
   app delivers no callbacks). Warnings: double playback (`.keepPlaying` and tapped device == output) and "muted by
-  another route" (another enabled route taps the app with `.muteWhileRouted`; any muting tap mutes it).
+  another route" (another running route taps the app with `.muteWhileRouted`; any muting tap mutes it).
 - Limitations: an app on two output devices is captured only on the tapped one; the default mute removes the app
   from a Loopback device another route reads; a permission reset while Sixfold runs can make the engine's next
   IOProc creation on a tap aggregate show the prompt and block the control queue until answered; an app running

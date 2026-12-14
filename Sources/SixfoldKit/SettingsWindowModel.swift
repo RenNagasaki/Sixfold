@@ -2,6 +2,7 @@ import Foundation
 import Observation
 
 public enum SettingsSelection: Hashable, Sendable {
+    case general
     case route(RouteKey)
     case output(String)
 }
@@ -27,7 +28,8 @@ public struct SidebarItem: Identifiable, Equatable, Sendable {
     public let isActive: Bool
 }
 
-/// The settings window: route and output list, the selected route's or output's editors, meters and counters.
+/// The settings window: General page (autostart), route and output list, the selected route's or output's editors,
+/// meters and counters.
 /// Route properties describe the selected route, output properties the selected output (neutral values without).
 @Observable
 @MainActor
@@ -53,21 +55,40 @@ public final class SettingsWindowModel {
     public private(set) var routeAppRefusal: String?
 
     @ObservationIgnored private let controller: RoutesController
+    @ObservationIgnored private let autostartModel: AutostartModel
     @ObservationIgnored private let appLocator: AppLocator
     @ObservationIgnored private let ownBundleID: String?
 
     /// `ownBundleID`: Sixfold's own id, refused as an app source.
     public init(
         controller: RoutesController,
+        autostart: AutostartModel,
         l10n: L10n,
         appLocator: AppLocator = WorkspaceAppLocator(),
         ownBundleID: String? = Bundle.main.bundleIdentifier
     ) {
         self.controller = controller
+        autostartModel = autostart
         self.l10n = l10n
         self.appLocator = appLocator
         self.ownBundleID = ownBundleID
         text = DisplayText(l10n: l10n)
+    }
+
+    // MARK: General page
+
+    public var autostart: AutostartRow { text.autostartRow(autostartModel) }
+
+    public func setAutostart(_ on: Bool) {
+        autostartModel.setOn(on)
+    }
+
+    public func openLoginItems() {
+        autostartModel.openSystemSettings()
+    }
+
+    public func refreshAutostart() {
+        autostartModel.refresh()
     }
 
     // MARK: Window and selection
@@ -92,7 +113,7 @@ public final class SettingsWindowModel {
                 id: .route(key),
                 title: routeLabel(key),
                 subtitle: status(key),
-                isActive: controller.isEnabled(key)
+                isActive: controller.isRunning(key)
             )
         }
     }
@@ -283,8 +304,17 @@ public final class SettingsWindowModel {
 
     public func removeRoute(_ key: RouteKey) {
         controller.removeRoute(key)
-        if selection != nil, selectedRouteKey == nil, selectedOutputUID == nil {
+        if selectsRemovedItem {
             select(nil)
+        }
+    }
+
+    /// The selected route or output no longer exists (removing a route may remove its output too).
+    private var selectsRemovedItem: Bool {
+        switch selection {
+        case .route: selectedRouteKey == nil
+        case .output: selectedOutputUID == nil
+        case .general, nil: false
         }
     }
 
@@ -399,7 +429,7 @@ public final class SettingsWindowModel {
         return controller.routeMessages[key]?.opensPrivacySettings ?? false
     }
 
-    /// Switches the selected (disabled) route between a device and an app source.
+    /// Switches the selected (off) route between a device and an app source.
     public func setRouteSource(_ source: RouteSource) {
         guard let key = selectedRouteKey, let newKey = controller.changeSource(of: key, to: source), newKey != key else { return }
         select(.route(newKey))
@@ -640,10 +670,10 @@ public final class SettingsWindowModel {
         controller.setCrossover(hz, for: uid)
     }
 
-    /// Bass management only acts on the upmix branch: shown while an enabled route on the output passes through.
+    /// Bass management only acts on the upmix branch: shown while a running route on the output passes through.
     public var bassManagementNote: String? {
         guard let uid = selectedOutputUID else { return nil }
-        let passing = controller.enabledKeys.contains { key in
+        let passing = controller.runningKeys.contains { key in
             let stats = controller.stats(for: key)
             return key.outputUID == uid && stats.state.isActive && stats.activeMode == .passthrough
         }
@@ -716,7 +746,7 @@ public final class SettingsWindowModel {
         switch selection {
         case .route(let key): controller.setMeterTarget(.route(key))
         case .output(let uid): controller.setMeterTarget(.output(uid))
-        case nil: controller.setMeterTarget(nil)
+        case .general, nil: controller.setMeterTarget(nil)
         }
     }
 
@@ -725,7 +755,8 @@ public final class SettingsWindowModel {
             isEnabled: controller.isEnabled(key),
             stats: controller.stats(for: key),
             mode: controller.preferences(for: key).mode,
-            appWait: controller.appWait(for: key)
+            appWait: controller.appWait(for: key),
+            startWait: controller.startWait(for: key)
         )
     }
 

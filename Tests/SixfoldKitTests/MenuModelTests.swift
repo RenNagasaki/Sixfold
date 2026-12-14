@@ -30,13 +30,13 @@ import Testing
         #expect(menu.rows.map(\.messageText) == [nil, nil, nil])
     }
 
-    @Test func aDisconnectedDeviceKeepsItsLastNameAndBlocksTheToggleWithTheHint() {
+    @Test func aDisconnectedDeviceKeepsItsLastNameAndShowsTheHintButTheToggleStillSwitchesOn() {
         harness.addRoutes(Fixtures.loopbackToUsb)
         controller.refreshDevices([Fixtures.loopback])
         let menu = harness.makeMenu()
 
         #expect(menu.rows[0].label == "Loopback 6ch -> USB Interface")
-        #expect(!menu.rows[0].canToggle)
+        #expect(menu.rows[0].canToggle)
         #expect(menu.rows[0].messageText == "The selected device is not available. Connect it or choose another device.")
     }
 
@@ -54,7 +54,7 @@ import Testing
         #expect(harness.makeMenu().rows[0].status == "Input: 5.1 - Passthrough (manual)")
         #expect(harness.makeMenu(l10n: Fixtures.german).rows[0].status == "Eingang: 5.1 - Durchleitung (manuell)")
         #expect(harness.makeMenu().rows[0].isEnabled)
-        #expect(harness.makeMenu().hasEnabledRoutes)
+        #expect(harness.makeMenu().hasRunningRoutes)
     }
 
     @Test func primingRowRightAfterEnableShowsNoSignalNotOldStats() async {
@@ -135,7 +135,8 @@ import Testing
         await menu.setEnabled(true, for: Fixtures.loopbackToUsb)
 
         #expect(menu.rows[0].messageText == expected)
-        #expect(!menu.rows[0].isEnabled)
+        #expect(menu.rows[0].isEnabled)
+        #expect(menu.rows[0].status == "Waiting")
     }
 
     @Test func mapProblemOnEnableShowsTheHintInEnglishAndGerman() async {
@@ -212,6 +213,100 @@ import Testing
 
         #expect(harness.engine.routes.isEmpty)
         #expect(harness.engine.removeCalls.count == 2)
-        #expect(!harness.makeMenu().hasEnabledRoutes)
+        #expect(!harness.makeMenu().hasRunningRoutes)
+    }
+}
+
+@MainActor
+@Suite struct MenuAutostartTests {
+    let harness = Harness()
+
+    @Test func offAndToggleableWhileNotRegistered() {
+        let row = harness.makeMenu().autostart
+
+        #expect(row.label == "Open at login")
+        #expect(!row.isOn)
+        #expect(row.canToggle)
+        #expect(row.hintText == nil)
+        #expect(!row.opensLoginItems)
+        #expect(row.errorText == nil)
+    }
+
+    @Test func enabledShowsOnWithoutHint() {
+        harness.loginItem.status = .enabled
+        let menu = harness.makeMenu()
+        menu.refreshAutostart()
+
+        #expect(menu.autostart.isOn)
+        #expect(menu.autostart.hintText == nil)
+        #expect(!menu.autostart.opensLoginItems)
+    }
+
+    @Test func requiresApprovalShowsOnWithHintAndLoginItemsButton() {
+        harness.loginItem.status = .requiresApproval
+        let menu = harness.makeMenu()
+        menu.refreshAutostart()
+
+        #expect(menu.autostart.isOn)
+        #expect(menu.autostart.hintText == "Allow Sixfold in System Settings > General > Login Items.")
+        #expect(menu.autostart.opensLoginItems)
+        #expect(menu.autostart.openLoginItemsLabel == "Open Login Items")
+
+        menu.openLoginItems()
+        #expect(harness.loginItem.settingsOpened == 1)
+    }
+
+    @Test func unavailableDisablesTheToggleWithItsText() {
+        harness.loginItem.status = .unavailable
+        let menu = harness.makeMenu()
+        let german = harness.makeMenu(l10n: Fixtures.german)
+        menu.refreshAutostart()
+
+        #expect(!menu.autostart.canToggle)
+        #expect(!menu.autostart.isOn)
+        #expect(menu.autostart.hintText == "Open at login is not available for this copy of Sixfold.")
+        #expect(german.autostart.hintText == "Beim Anmelden starten ist f\u{00FC}r diese Kopie von Sixfold nicht verf\u{00FC}gbar.")
+        #expect(!menu.autostart.opensLoginItems)
+    }
+
+    @Test func togglingOnRegistersOnce() {
+        let menu = harness.makeMenu()
+
+        menu.setAutostart(true)
+
+        #expect(harness.loginItem.registerCalls == 1)
+        #expect(menu.autostart.isOn)
+    }
+
+    @Test func failedRegisterShowsTheErrorAndTheRealStatus() {
+        harness.loginItem.registerFails = true
+        let menu = harness.makeMenu()
+
+        menu.setAutostart(true)
+
+        #expect(menu.autostart.errorText == "Could not add Sixfold to the login items.")
+        #expect(!menu.autostart.isOn)
+    }
+
+    @Test func failedUnregisterShowsItsError() {
+        harness.loginItem.status = .enabled
+        harness.loginItem.unregisterFails = true
+        let menu = harness.makeMenu()
+        menu.refreshAutostart()
+
+        menu.setAutostart(false)
+
+        #expect(harness.loginItem.unregisterCalls == 1)
+        #expect(menu.autostart.errorText == "Could not remove Sixfold from the login items.")
+        #expect(menu.autostart.isOn)
+    }
+
+    @Test func menuAndWindowShareOneAutostartState() {
+        let menu = harness.makeMenu()
+        let window = harness.makeWindow()
+
+        window.setAutostart(true)
+
+        #expect(menu.autostart.isOn)
     }
 }

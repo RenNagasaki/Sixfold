@@ -36,6 +36,8 @@ struct SettingsWindowView: View {
             get: { model.selection },
             set: { model.select($0) }
         )) {
+            Label(l10n(.settingsGeneral), systemImage: "gearshape")
+                .tag(SettingsSelection.general)
             Section(l10n(.settingsRoutes)) {
                 ForEach(model.routeItems) { item in
                     SidebarRow(item: item)
@@ -78,7 +80,9 @@ struct SettingsWindowView: View {
                 MessageBanner(text: message)
                     .padding([.horizontal, .top], 16)
             }
-            if let key = model.selectedRouteKey {
+            if model.selection == .general {
+                GeneralDetailView(model: model)
+            } else if let key = model.selectedRouteKey {
                 RouteDetailView(model: model, key: key)
             } else if model.selectedOutputUID != nil {
                 OutputDetailView(model: model)
