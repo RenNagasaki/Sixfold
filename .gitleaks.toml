@@ -1,0 +1,5 @@
+# gitleaks config for the CI secret scan (see the `gitleaks` job in .gitlab-ci.yml).
+# Extends gitleaks' built-in rule set.
+
+[extend]
+useDefault = true

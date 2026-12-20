@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "repository": "RenNagasaki/Sixfold",
+  "description": "Open-source macOS menu bar app that upmixes stereo to 5.1 surround in real time and passes native 5.1/7.1 through, per input device or per app.",
+  "topics": [
+    "macos",
+    "audio",
+    "coreaudio",
+    "surround-sound",
+    "upmix",
+    "menu-bar-app",
+    "swiftui",
+    "cpp"
+  ]
+}
